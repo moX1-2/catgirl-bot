@@ -1,10 +1,11 @@
-import html
 # -*- coding: utf-8 -*-
 """
 Agent 决策主循环
 包含多模态视觉处理、多轮自反思工具调用、SVG 视觉回显与优雅错误自愈兜底
 """
 
+import os
+import html
 import re
 import json
 import asyncio
@@ -12,10 +13,15 @@ from typing import Optional, List, Tuple
 
 from ..config import (
     MODEL_NAME,
+    LLM_MAX_TOKENS,
     MAX_IMAGES_PER_TURN,
     MAX_HISTORY_TURNS,
+    IMAGE_GEN_ENABLED,
+    BILIBILI_VIDEO_ENABLED,
+    AGENT_MAX_TOOL_ROUNDS,
 )
-from ..prompts import PROMPT_CATGIRL_BASE
+from ..limiter import workspace_auth
+from ..prompts import build_system_prompt
 from ..clock import get_utc8_wall_clock
 from .client import get_llm_client
 from .history import get_session_history, append_to_history
@@ -44,65 +50,82 @@ from ..workspace import workspace_manager
 from ..tools.image import fetch_image_as_base64
 
 
-ALL_AGENT_TOOLS = [
+BASE_AGENT_TOOLS = [
     TAVILY_TOOL_DEFINITION,
     FETCH_WEB_PAGE_TOOL_DEFINITION,
-    ANALYZE_BILIBILI_VIDEO_TOOL_DEFINITION,
     DRAW_SVG_TOOL_DEFINITION,
-    GENERATE_IMAGE_TOOL_DEFINITION,
     SEND_VOICE_TOOL_DEFINITION,
     SEARCH_MUSIC_CANDIDATES_TOOL_DEFINITION,
     PLAY_MUSIC_TOOL_DEFINITION,
+]
+
+if BILIBILI_VIDEO_ENABLED:
+    BASE_AGENT_TOOLS.insert(2, ANALYZE_BILIBILI_VIDEO_TOOL_DEFINITION)
+
+# AI 生图工具仅在引擎可用时暴露给模型, 避免对已下线的工具发起无效调用
+if IMAGE_GEN_ENABLED:
+    BASE_AGENT_TOOLS.append(GENERATE_IMAGE_TOOL_DEFINITION)
+
+WORKSPACE_TOOLS = [
     WORKSPACE_RUN_TOOL_DEFINITION,
     WORKSPACE_WRITE_TOOL_DEFINITION,
     WORKSPACE_READ_TOOL_DEFINITION,
-    WORKSPACE_LIST_TOOL_DEFINITION
+    WORKSPACE_LIST_TOOL_DEFINITION,
 ]
+
+ALL_AGENT_TOOLS = BASE_AGENT_TOOLS + WORKSPACE_TOOLS
+
 
 async def ask_llm(
     session_key: str,
     sender_name: str,
     user_msg: str,
     image_urls: Optional[List[str]] = None,
-    recent_context: Optional[str] = None
+    recent_context: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> Tuple[str, Optional[str], Optional[str]]:
     """
     自主 Agent 决策与自反思主流程。
-    返回: (reply_text, generated_svg_png_b64)
+    返回: (reply_text, generated_svg_png_b64, generated_voice_b64)
     若发生不可逆异常，返回萌系友好兜底文案，绝不静默失联。
     """
     client = get_llm_client()
     history_messages = get_session_history(session_key)
+    can_use_workspace = bool(user_id and workspace_auth.is_authorized(str(user_id)))
+    active_tools = ALL_AGENT_TOOLS if can_use_workspace else BASE_AGENT_TOOLS
 
-    system_content = f"{PROMPT_CATGIRL_BASE}\n\n{get_utc8_wall_clock()}"
+    # System Prompt 保持纯静态以最大化命中 KV Prefix Cache；墙钟时间放在当前用户消息末尾
+    system_content = build_system_prompt(IMAGE_GEN_ENABLED, BILIBILI_VIDEO_ENABLED)
     messages_to_send = [{"role": "system", "content": system_content}]
     messages_to_send.extend(history_messages)
 
     current_text = f"{sender_name}: {user_msg}" if user_msg else f"{sender_name}: 发了张图"
+    wall_clock = get_utc8_wall_clock()
     if recent_context:
-        prompt_text = f"{recent_context}\n\n【当前消息】\n{current_text}"
+        prompt_text = f"{recent_context}\n\n【当前消息】\n{current_text}\n\n{wall_clock}"
     else:
-        prompt_text = current_text
+        prompt_text = f"{current_text}\n\n{wall_clock}"
 
-    # 多模态图片全量预加载与 Base64 高保真优化 (双协议通吃，彻底消灭'多媒体直链看不了'Bug)
+    # 多模态图片并发预加载与 Base64 高保真优化
     valid_images = []
     if image_urls:
-        target_urls = image_urls[:MAX_IMAGES_PER_TURN]
-        for u in target_urls:
-            clean_u = html.unescape(u).strip()
+        target_urls = [html.unescape(u).strip() for u in image_urls[:MAX_IMAGES_PER_TURN] if u]
+
+        async def _load_one_image(clean_u: str) -> Optional[str]:
             if clean_u.startswith("data:image"):
-                valid_images.append(clean_u)
-            else:
-                # 无论是 HTTP/HTTPS 链接、QQ 图床直链还是本地路径，一律经由 fetch_image_as_base64 处理：
-                # 1. 自动利用 Pillow 智能缩放压缩 (长图/表情包无损适配)，避免大图打爆带宽与内存
-                # 2. 携带 QQ 空间防盗链请求头下载
-                # 3. 产出标准的 data:image/jpeg;base64，Google 原生 inline_data 与 OpenAI 双协议 100% 完美解析！
-                b64 = await fetch_image_as_base64(clean_u)
-                if b64:
-                    valid_images.append(b64)
-                elif clean_u.startswith("http"):
-                    valid_images.append(clean_u)
-        print(f"[*] 成功装载多模态视觉输入: {len(valid_images)} / {len(target_urls)} 张 (全量高保真 Base64)")
+                return clean_u
+            b64 = await fetch_image_as_base64(clean_u)
+            if b64:
+                return b64
+            if clean_u.startswith("http"):
+                return clean_u
+            return None
+
+        loaded = await asyncio.gather(*[_load_one_image(u) for u in target_urls], return_exceptions=True)
+        for item in loaded:
+            if isinstance(item, str) and item:
+                valid_images.append(item)
+        print(f"[*] 成功装载多模态视觉输入: {len(valid_images)} / {len(target_urls)} 张 (并发 Base64)")
 
     if valid_images:
         content_parts = [{"type": "text", "text": prompt_text}]
@@ -118,9 +141,9 @@ async def ask_llm(
             response = await client.chat.completions.create(
                 model=MODEL_NAME,
                 messages=messages_to_send,
-                tools=ALL_AGENT_TOOLS,
+                tools=active_tools,
                 tool_choice="auto",
-                max_tokens=700,
+                max_tokens=LLM_MAX_TOKENS,
                 temperature=0.85,
             )
         except Exception as e_first:
@@ -133,9 +156,9 @@ async def ask_llm(
                 response = await client.chat.completions.create(
                     model=MODEL_NAME,
                     messages=messages_to_send,
-                    tools=ALL_AGENT_TOOLS,
+                    tools=active_tools,
                     tool_choice="auto",
-                    max_tokens=700,
+                    max_tokens=LLM_MAX_TOKENS,
                     temperature=0.85,
                 )
             else:
@@ -147,14 +170,14 @@ async def ask_llm(
         active_candidate_images = []
         reply = ""
 
-        # 自主 Agent 多轮思考、工具调用与视觉重绘循环 (上限 10 轮，模型自主决定何时收敛)
-        for step in range(15):
+        max_rounds = max(1, AGENT_MAX_TOOL_ROUNDS)
+        for step in range(max_rounds):
             if not current_msg.tool_calls:
                 reply = (current_msg.content or "").strip()
                 print(f"[*] Agent 自主决定收敛完成 (轮次 {step})，正在组织最终回复...")
                 break
 
-            print(f"[*] Agent 自主循环 (轮次 {step+1}/15): 触发 {len(current_msg.tool_calls)} 个工具调用")
+            print(f"[*] Agent 自主循环 (轮次 {step+1}/{max_rounds}): 触发 {len(current_msg.tool_calls)} 个工具调用")
             messages_to_send.append(current_msg)
 
             for tc in current_msg.tool_calls:
@@ -237,6 +260,14 @@ async def ask_llm(
                             "content": f"未能下载该版本的可用音源: {m_err}"
                         })
                 elif fn_name == "generate_image":
+                    if not IMAGE_GEN_ENABLED:
+                        print("[-] 收到 generate_image 调用，但生图引擎已下线，返回降级提示")
+                        messages_to_send.append({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": "AI 生图引擎当前下线维护中，此工具不可用。请改用 draw_svg 绘制矢量示意图，或告知用户暂时只能出矢量图。"
+                        })
+                        continue
                     p_prompt = args.get("prompt", "")
                     p_ref = args.get("reference_image_url")
                     print(f"[*] 执行 AI 绘画大模型 (gemini-3.1-flash-image 并发双候选) (轮次 {step+1})")
@@ -292,33 +323,43 @@ async def ask_llm(
                             "tool_call_id": tc.id,
                             "content": f"AI 绘画未能生成: {err_msg}。请向用户说明情况，或者自主转用 draw_svg 绘制矢量图说明。"
                         })
-                elif fn_name == "workspace_run":
-                    cmd = args.get("command", "")
-                    print(f"[*] 执行沙箱命令 (轮次 {step+1}): {cmd[:50]}")
-                    code_ret, out_str, err_str = workspace_manager.run_command(session_key, cmd)
-                    res_text = f"退出码: {code_ret}\n标准输出:\n{out_str or '(无输出)'}\n标准错误:\n{err_str or '(无错误)'}"
-                    messages_to_send.append({"role": "tool", "tool_call_id": tc.id, "content": res_text})
-                elif fn_name == "workspace_write":
-                    fname = args.get("filename", "")
-                    fcontent = args.get("content", "")
-                    print(f"[*] 写入沙箱文件 (轮次 {step+1}): {fname} ({len(fcontent)} 字符)")
-                    ok, msg_res = workspace_manager.write_file(session_key, fname, fcontent)
-                    messages_to_send.append({"role": "tool", "tool_call_id": tc.id, "content": msg_res})
-                elif fn_name == "workspace_read":
-                    fname = args.get("filename", "")
-                    print(f"[*] 读取沙箱文件 (轮次 {step+1}): {fname}")
-                    ok, msg_res = workspace_manager.read_file(session_key, fname)
-                    messages_to_send.append({"role": "tool", "tool_call_id": tc.id, "content": msg_res})
-                elif fn_name == "workspace_list":
-                    print(f"[*] 查看沙箱文件清单 (轮次 {step+1})")
-                    items = workspace_manager.list_files(session_key)
-                    res_content = json.dumps(items, ensure_ascii=False) if items else "沙箱工作区当前为空。"
-                    messages_to_send.append({"role": "tool", "tool_call_id": tc.id, "content": res_content})
+                elif fn_name in ("workspace_run", "workspace_write", "workspace_read", "workspace_list"):
+                    if not can_use_workspace:
+                        messages_to_send.append({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": "权限不足：当前账号未被授权使用沙箱工作区（可请管理员通过 /ws allow <QQ> 授权）喵。"
+                        })
+                        continue
+                    if fn_name == "workspace_run":
+                        cmd = args.get("command", "")
+                        print(f"[*] 执行沙箱命令 (轮次 {step+1}): {cmd[:50]}")
+                        code_ret, out_str, err_str = await asyncio.to_thread(
+                            workspace_manager.run_command, session_key, cmd
+                        )
+                        res_text = f"退出码: {code_ret}\n标准输出:\n{out_str or '(无输出)'}\n标准错误:\n{err_str or '(无错误)'}"
+                        messages_to_send.append({"role": "tool", "tool_call_id": tc.id, "content": res_text})
+                    elif fn_name == "workspace_write":
+                        fname = args.get("filename", "")
+                        fcontent = args.get("content", "")
+                        print(f"[*] 写入沙箱文件 (轮次 {step+1}): {fname} ({len(fcontent)} 字符)")
+                        ok, msg_res = workspace_manager.write_file(session_key, fname, fcontent)
+                        messages_to_send.append({"role": "tool", "tool_call_id": tc.id, "content": msg_res})
+                    elif fn_name == "workspace_read":
+                        fname = args.get("filename", "")
+                        print(f"[*] 读取沙箱文件 (轮次 {step+1}): {fname}")
+                        ok, msg_res = workspace_manager.read_file(session_key, fname)
+                        messages_to_send.append({"role": "tool", "tool_call_id": tc.id, "content": msg_res})
+                    elif fn_name == "workspace_list":
+                        print(f"[*] 查看沙箱文件清单 (轮次 {step+1})")
+                        items = workspace_manager.list_files(session_key)
+                        res_content = json.dumps(items, ensure_ascii=False) if items else "沙箱工作区当前为空。"
+                        messages_to_send.append({"role": "tool", "tool_call_id": tc.id, "content": res_content})
                 elif fn_name == "draw_svg":
                     svg_title = args.get("title", "示意图")
                     svg_code = args.get("svg_code", "")
                     print(f"[*] 执行 SVG 绘图与渲染 (轮次 {step+1}): {svg_title}")
-                    b64_img, err_msg = render_svg_to_png_base64(svg_code)
+                    b64_img, err_msg = await asyncio.to_thread(render_svg_to_png_base64, svg_code)
                     if b64_img:
                         generated_svg_b64 = b64_img
                         messages_to_send.append({
@@ -350,9 +391,9 @@ async def ask_llm(
             next_resp = await client.chat.completions.create(
                 model=MODEL_NAME,
                 messages=messages_to_send,
-                tools=ALL_AGENT_TOOLS,
+                tools=active_tools,
                 tool_choice="auto",
-                max_tokens=700,
+                max_tokens=LLM_MAX_TOKENS,
                 temperature=0.85,
             )
             current_msg = next_resp.choices[0].message
@@ -365,7 +406,7 @@ async def ask_llm(
             final_resp = await client.chat.completions.create(
                 model=MODEL_NAME,
                 messages=messages_to_send,
-                max_tokens=700,
+                max_tokens=LLM_MAX_TOKENS,
                 temperature=0.85,
             )
             reply = (final_resp.choices[0].message.content or "").strip()
@@ -388,7 +429,7 @@ async def ask_llm(
         if not generated_svg_b64 and ("<svg" in reply.lower() and "</svg>" in reply.lower()):
             svg_match = re.search(r"<svg[\s\S]*?</svg>", reply, flags=re.I)
             if svg_match:
-                b64_img, _ = render_svg_to_png_base64(svg_match.group(0))
+                b64_img, _ = await asyncio.to_thread(render_svg_to_png_base64, svg_match.group(0))
                 if b64_img:
                     generated_svg_b64 = b64_img
                     reply = re.sub(r"```(?:xml|svg)?\s*<svg[\s\S]*?</svg>\s*```", "", reply, flags=re.I)

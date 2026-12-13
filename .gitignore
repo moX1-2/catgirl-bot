@@ -7,3 +7,6 @@ __pycache__/
 *.tmp
 *.log
 .DS_Store
+catgirl/blacklist.json
+catgirl/workspace_allowlist.json
+catgirl/ambient_config.json

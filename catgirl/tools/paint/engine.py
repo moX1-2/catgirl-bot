@@ -9,6 +9,7 @@ from typing import Tuple, List, Optional, Any
 import httpx
 
 from ...config import API_KEY, BASE_URL, IMAGE_GEN_MODEL, IMAGE_GEN_CANDIDATES
+from ...agent.endpoint import build_openai_headers
 from ...limiter import image_limiter
 from .composer import compose_generation_payload
 
@@ -27,11 +28,8 @@ async def _fetch_single_candidate(user_parts, variation_tag: str, timeout: float
         url = f"{clean_base}/chat/completions"
     else:
         url = f"{clean_base}/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {API_KEY}",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    }
+    headers = build_openai_headers(API_KEY)
+    headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     payload = {
         "model": IMAGE_GEN_MODEL,
         "messages": [{"role": "user", "content": parts}],

@@ -1,10 +1,11 @@
-import asyncio
 # -*- coding: utf-8 -*-
 """
 事件派发与交互调度器
 负责消息解析、速率拦截、指令分流、概率唤醒触发与多模态回复下发
 """
 
+import asyncio
+import json
 import re
 import html
 import random
@@ -37,7 +38,64 @@ from ..onebot.context import (
     fetch_recent_group_context
 )
 from ..agent.loop import ask_llm
+from ..agent.ambient import record_group_bot_activity, record_group_human_activity
 from .admin import handle_admin_or_help
+
+# 同一会话串行处理锁: 防止连发消息并发写历史导致上下文串位、回复乱序
+_session_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _get_session_lock(session_key: str) -> asyncio.Lock:
+    lock = _session_locks.get(session_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _session_locks[session_key] = lock
+    return lock
+
+
+def cleanup_idle_session_locks(active_keys) -> int:
+    """清理已过期会话对应的空闲锁，防止内存字典无限增长"""
+    removed = 0
+    for k in list(_session_locks.keys()):
+        if k not in active_keys:
+            lock = _session_locks.get(k)
+            if lock is not None and not lock.locked():
+                _session_locks.pop(k, None)
+                removed += 1
+    return removed
+
+
+async def _resolve_image_file(ws, file_v: str, timeout: float = 3.0):
+    """把 OneBot 图片 file 字段解析为可下载的直链 (失败返回 None)"""
+    try:
+        img_resp = await call_api(ws, "get_image", {"file": file_v}, timeout=timeout)
+        if img_resp and isinstance(img_resp.get("data"), dict):
+            direct_u = img_resp["data"].get("url")
+            if direct_u and str(direct_u).startswith("http"):
+                return html.unescape(direct_u).strip()
+    except Exception as e:
+        print(f"[-] get_image 解析图片失败: {e}")
+    return None
+
+
+async def _collect_images(ws, file_values, image_urls):
+    """并发解析所有待转直链的图片 file 字段, 结果按顺序并入 image_urls"""
+    pending = []
+    seen = set()
+    for f_val in file_values:
+        if not f_val or f_val in seen:
+            continue
+        seen.add(f_val)
+        pending.append(f_val)
+    if not pending:
+        return
+    resolved = await asyncio.gather(
+        *[_resolve_image_file(ws, f_val) for f_val in pending],
+        return_exceptions=True,
+    )
+    for url in resolved:
+        if isinstance(url, str) and url and url not in image_urls:
+            image_urls.append(url)
 
 async def process_message_event(ws, event: Dict[str, Any]):
     """处理 OneBot message 消息事件"""
@@ -73,6 +131,7 @@ async def process_message_event(ws, event: Dict[str, Any]):
     image_urls = []
     forward_ids = []
     reply_ids = []
+    pending_image_files = []   # 需要经 get_image 换成直链的 file 字段
 
     if isinstance(message_segments, list):
         for seg in message_segments:
@@ -103,15 +162,7 @@ async def process_message_event(ws, event: Dict[str, Any]):
                         clean_u = html.unescape(file_v).strip()
                         if clean_u not in image_urls: image_urls.append(clean_u)
                     else:
-                        try:
-                            img_resp = await call_api(ws, "get_image", {"file": file_v}, timeout=3.0)
-                            if img_resp and isinstance(img_resp.get("data"), dict):
-                                direct_u = img_resp["data"].get("url")
-                                if direct_u and direct_u.startswith("http"):
-                                    clean_u = html.unescape(direct_u).strip()
-                                    if clean_u not in image_urls: image_urls.append(clean_u)
-                        except Exception as e:
-                            print(f"[-] get_image 解析图片失败: {e}")
+                        pending_image_files.append(file_v)
             elif seg_type == "forward":
                 fid = seg_data.get("id")
                 if fid: forward_ids.append(fid)
@@ -129,15 +180,7 @@ async def process_message_event(ws, event: Dict[str, Any]):
         for m in re.finditer(r"\[CQ:(?:image|mface|marketface)[^]]*file=([^,\]]+)", raw_text):
             f_val = m.group(1).strip()
             if not f_val.startswith("http") and not any(f_val in u for u in image_urls):
-                try:
-                    img_resp = await call_api(ws, "get_image", {"file": f_val}, timeout=3.0)
-                    if img_resp and isinstance(img_resp.get("data"), dict):
-                        direct_u = img_resp["data"].get("url")
-                        if direct_u and direct_u.startswith("http"):
-                            clean_u = html.unescape(direct_u).strip()
-                            if clean_u not in image_urls: image_urls.append(clean_u)
-                except Exception:
-                    pass
+                pending_image_files.append(f_val)
         for m in re.finditer(r"\[CQ:forward,id=([^,\]]+)\]", raw_text):
             forward_ids.append(m.group(1))
         for m in re.finditer(r"\[CQ:reply,id=([^,\]]+)\]", raw_text):
@@ -158,6 +201,8 @@ async def process_message_event(ws, event: Dict[str, Any]):
     # ---------- 指令系统拦截 (0 Token 毫秒级直接响应) ----------
     intercepted = await handle_admin_or_help(ws, user_text, user_id, group_id, msg_type)
     if intercepted:
+        if msg_type == "group" and group_id:
+            record_group_bot_activity(group_id, awaiting_human=True)
         return
 
     # ---------- 唤醒词与触发判定 ----------
@@ -166,6 +211,7 @@ async def process_message_event(ws, event: Dict[str, Any]):
         is_triggered = True
     elif msg_type == "group":
         record_recent_group_message(event)
+        record_group_human_activity(group_id)
         is_at = False
         if isinstance(message_segments, list):
             for s in message_segments:
@@ -179,21 +225,19 @@ async def process_message_event(ws, event: Dict[str, Any]):
         direct_keywords = ["小橘", "阿橘", "橘宝", "猫猫", "喵喵"]
         has_direct_keyword = any(kw in typed_text for kw in direct_keywords)
 
-        # 2. 「鱼」关键词概率唤醒：严格根据真实打字判定
+        # 2. 「鱼」关键词概率唤醒 —— 已停用 (节约 LLM 额度，避免闲聊随机唤起烧 token)
         fish_triggered = False
-        if "鱼" in typed_text and not has_direct_keyword and not is_at:
-            roll = random.random()
-            if roll < FISH_TRIGGER_PROBABILITY:
-                fish_triggered = True
-                print(f"[*] 命中关键词「鱼」概率唤醒触发: roll={roll:.3f} < {FISH_TRIGGER_PROBABILITY}")
-            else:
-                print(f"[-] 忽略「鱼」关键词: roll={roll:.3f} >= {FISH_TRIGGER_PROBABILITY} (静默不打扰)")
 
-        if is_at or has_direct_keyword or fish_triggered:
+        # 仅「@ 机器人」或「专属名字唤醒词」才响应
+        if is_at or has_direct_keyword:
             is_triggered = True
 
     if not is_triggered:
         return
+
+    # 仅在确认唤醒后再解析图片 file -> 直链，避免大群普通表情包刷屏触发无谓 get_image RPC
+    if pending_image_files:
+        await _collect_images(ws, pending_image_files, image_urls)
 
     # 展开合并转发与引用
     extra_context_lines = []
@@ -232,7 +276,14 @@ async def process_message_event(ws, event: Dict[str, Any]):
         recent_ctx = ""
 
     print(f"[*] 正在生成回复: 来源={session_key}, 用户={sender}")
-    reply, gen_img, gen_voice = await ask_llm(session_key, sender, full_user_msg, image_urls, recent_ctx)
+    # 同一会话内串行执行, 保证连发消息时历史上下文与回复顺序一致
+    async with _get_session_lock(session_key):
+        reply, gen_img, gen_voice = await ask_llm(
+            session_key, sender, full_user_msg, image_urls, recent_ctx, user_id=str(user_id)
+        )
+
+    if msg_type == "group" and group_id and (reply or gen_img or gen_voice):
+        record_group_bot_activity(group_id, awaiting_human=True)
 
     if reply or gen_img:
         clean_reply = clean_markdown_for_qq(reply) if reply else ""

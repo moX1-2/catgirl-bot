@@ -7,17 +7,17 @@ DRAW_SVG_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "draw_svg",
-        "description": "【方案A：SVG 矢量制图 (无频率限制/速度秒级)】绘制结构清晰的矢量图并自动光栅化为高清图片。最适用于：系统架构图、流程逻辑图、技术对比卡片、数据示意图、UI排版框架或简笔线条猫猫涂鸦。优势：秒级生成、中文字体排版精准、无生成频率限制。当内容偏向逻辑、排版、图表、卡片时优先选择此工具。",
+        "description": "绘制 SVG 矢量图并渲染为 PNG 图片，适用于架构图、流程图、对比卡片、数据示意图或线条涂鸦。",
         "parameters": {
             "type": "object",
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": "图形的主题或简要描述，如 '系统架构流程图'"
+                    "description": "图形主题，如 '系统架构图'"
                 },
                 "svg_code": {
                     "type": "string",
-                    "description": "标准的 SVG XML 完整代码。必须包含 xmlns='http://www.w3.org/2000/svg'、width、height 与 viewBox，中文字体推荐使用 font-family='WenQuanYi Micro Hei, sans-serif'，建议使用优雅圆角底色 rect。"
+                    "description": "完整 SVG XML（含 xmlns='http://www.w3.org/2000/svg'、width、height、viewBox，中文字体推荐 WenQuanYi Micro Hei, sans-serif）。"
                 }
             },
             "required": ["title", "svg_code"]
@@ -47,18 +47,18 @@ SEND_VOICE_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "send_voice",
-        "description": "调用海螺 AI (MiniMax T2A v2 旗舰级拟真语音) 用阿橘的原声向用户发语音条。剧本写法秘诀：多用波浪线'~'拉长甜美元音，省略号'……'产生自然呼吸停顿，短句搭配逗号，建议 5~35 字以内，杜绝拗口长句！",
+        "description": "合成猫娘原声 QQ 语音条。仅当用户明确要求发语音、语音朗读或撒娇语音时调用；台词建议 5~35 字，可用 '~' 和 '……' 控制语气停顿。",
         "parameters": {
             "type": "object",
             "properties": {
                 "text": {
                     "type": "string",
-                    "description": "要朗诵的语音台词剧本。善用拟声词（如'喵呜~'、'嘻嘻'）、波浪号'~'与省略号'……'，情感鲜活生动！"
+                    "description": "要朗诵的口语化语音台词（建议 5~35 字）。"
                 },
                 "voice": {
                     "type": "string",
                     "enum": ["tianmei", "shaonv", "yujie", "boy"],
-                    "description": "音色选择。tianmei: 甜美少女/猫娘音(默认最推荐); shaonv: 元气活泼少女; yujie: 温柔御姐; boy: 活力少年。"
+                    "description": "音色：tianmei(甜美猫娘,默认)、shaonv(活泼少女)、yujie(温柔御姐)、boy(活力少年)。"
                 }
             },
             "required": ["text"]
@@ -114,7 +114,7 @@ WORKSPACE_RUN_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "workspace_run",
-        "description": "在会话专属的安全沙箱工作区中执行命令或运行脚本 (如运行 Python 数据计算、处理文本、批量清洗等)。禁止逃逸或破坏操作，自带超时强杀释放保护。",
+        "description": "在会话隔离沙箱目录内执行命令或 Python 脚本（带超时保护，仅授权用户可用）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -132,7 +132,7 @@ WORKSPACE_WRITE_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "workspace_write",
-        "description": "在沙箱工作区中创建或覆盖写入文件。受严格单文件大小与沙箱路径防逃逸保护。",
+        "description": "在沙箱工作区中写入文件（受单文件体积与防路径穿越限制）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -202,13 +202,13 @@ SEARCH_MUSIC_CANDIDATES_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "search_music_candidates",
-        "description": "【点歌前多候选透视与副歌起唱探测】在曲库中检索多个版本的候选歌曲清单。返回各候选版本的名称（含DJ/卡点/副歌等标签）、歌手、时长与副歌开唱时间（是否0秒开门见山直接唱副歌）。当用户对歌曲有特定版本要求（如DJ版、直接唱副歌那版、Live版、特定翻唱）时必须先调用此工具查看候选，选中心仪版本后调用 play_music(music_id=...) 精准播发！",
+        "description": "检索曲库多个候选版本（含版本后缀、时长、副歌起唱秒数与编号ID）。当用户指定版本偏好（如DJ版、副歌直接开唱、Live版）时先调用此工具。",
         "parameters": {
             "type": "object",
             "properties": {
                 "keyword": {
                     "type": "string",
-                    "description": "要检索的歌曲名或核心关键词，例如 '心墙 DJ'、'晴天'、'告白气球'"
+                    "description": "歌曲名或关键词，如 '心墙 DJ'、'晴天'"
                 }
             },
             "required": ["keyword"]
@@ -220,17 +220,17 @@ PLAY_MUSIC_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "play_music",
-        "description": "【纯原生语音点歌下发】以 QQ 原生语音气泡直接向聊天中播发高清母带音频。支持传入 search_music_candidates 挑选出的 music_id 精准播发，也支持直接传入 keyword 模糊播发。零卡片拦截风险，点击直接畅听整首！",
+        "description": "以 QQ 原生语音气泡点歌播放音频；传入 search_music_candidates 获得的 music_id 可精准播放指定版本，或传 keyword 搜索播放。",
         "parameters": {
             "type": "object",
             "properties": {
                 "music_id": {
                     "type": "string",
-                    "description": "通过 search_music_candidates 确认的特定版本编号ID，如 '142705065'。提供时将精准播发该特定版本！"
+                    "description": "候选版本编号ID，如 '142705065'。"
                 },
                 "keyword": {
                     "type": "string",
-                    "description": "歌曲名称或'歌名 歌手'，例如 '晴天'、'心墙 (DJ卡点版)'"
+                    "description": "歌曲名或 '歌名 歌手'，如 '晴天'"
                 }
             }
         }
@@ -241,17 +241,17 @@ ANALYZE_BILIBILI_VIDEO_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "analyze_bilibili_video",
-        "description": "【B站视频多模态逐秒视觉深度解析】输入 B 站视频链接（包含 BV号、av号、bilibili.com/video/ 或 b23.tv 短链），由系统自动获取音画视频流并通过轻量化抽帧瘦身，交由大模型逐秒视觉审阅，输出包含精确时间轴、画面分镜、剧情细节与生动观后感的专业深度长文解析。当用户发送 B 站视频链接并要求看视频、总结视频、分析视频内容时调用此工具。",
+        "description": "解析 B站视频（BV号、av号、bilibili.com/video/ 或 b23.tv 短链），抓取元信息、关键帧画面与弹幕并生成带时间轴、分镜细节和观后感的深度总结。",
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {
                     "type": "string",
-                    "description": "B站视频链接或BV号，如 'https://www.bilibili.com/video/BV1QF4m1M7Vd' 或 'b23.tv/xxx' 或 'BV1QF4m1M7Vd'"
+                    "description": "B站视频链接或BV号，如 'BV1QF4m1M7Vd' 或 'https://www.bilibili.com/video/...'"
                 },
                 "focus_prompt": {
                     "type": "string",
-                    "description": "用户特别关心的分析侧重点（可选，如：'重点看结尾彩蛋'、'分析剧情反转'、'提取画面中的排行榜'）"
+                    "description": "用户关心的分析侧重点（可选）"
                 }
             },
             "required": ["url"]

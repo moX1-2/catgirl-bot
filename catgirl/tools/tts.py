@@ -30,6 +30,16 @@ VOICE_PRESETS = {
     "boy": "cute_boy"             # 活力正太音
 }
 
+_tts_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_tts_client(timeout: float = 25.0) -> httpx.AsyncClient:
+    global _tts_client
+    if _tts_client is None or _tts_client.is_closed:
+        _tts_client = httpx.AsyncClient(timeout=timeout, verify=False)
+    return _tts_client
+
+
 async def generate_speech_minimax(
     text: str,
     voice_name: str = None,
@@ -89,25 +99,25 @@ async def generate_speech_minimax(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=timeout, verify=False) as client:
-            resp = await client.post(url, json=payload, headers=headers)
-            if resp.status_code == 200:
-                res_data = resp.json()
-                base_resp = res_data.get("base_resp", {})
-                status_code = base_resp.get("status_code")
-                if status_code == 0:
-                    hex_audio = res_data.get("data", {}).get("audio", "")
-                    if hex_audio:
-                        raw_bytes = bytes.fromhex(hex_audio)
-                        b64_audio = base64.b64encode(raw_bytes).decode("utf-8")
-                        return b64_audio, ""
-                    return None, "海螺返回的音频流为空。"
-                else:
-                    msg = base_resp.get("status_msg", "未知错误")
-                    print(f"[-] 海螺 TTS 业务报错 ({status_code}): {msg}")
-                    return None, f"海螺 TTS 错误: {msg}"
+        client = _get_tts_client(timeout)
+        resp = await client.post(url, json=payload, headers=headers, timeout=timeout)
+        if resp.status_code == 200:
+            res_data = resp.json()
+            base_resp = res_data.get("base_resp", {})
+            status_code = base_resp.get("status_code")
+            if status_code == 0:
+                hex_audio = res_data.get("data", {}).get("audio", "")
+                if hex_audio:
+                    raw_bytes = bytes.fromhex(hex_audio)
+                    b64_audio = base64.b64encode(raw_bytes).decode("utf-8")
+                    return b64_audio, ""
+                return None, "海螺返回的音频流为空。"
             else:
-                return None, f"海螺 HTTP 状态码 {resp.status_code}: {resp.text[:120]}"
+                msg = base_resp.get("status_msg", "未知错误")
+                print(f"[-] 海螺 TTS 业务报错 ({status_code}): {msg}")
+                return None, f"海螺 TTS 错误: {msg}"
+        else:
+            return None, f"海螺 HTTP 状态码 {resp.status_code}: {resp.text[:120]}"
     except Exception as e:
         print(f"[-] 海螺 TTS 网络请求异常: {e}")
         return None, f"海螺 TTS 请求异常: {e}"

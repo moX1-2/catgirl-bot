@@ -11,6 +11,7 @@ import shutil
 import hashlib
 import signal
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -21,6 +22,9 @@ from ..config import (
     WORKSPACE_CMD_TIMEOUT_SEC,
     WORKSPACE_TTL_SECONDS
 )
+
+# 单条命令最多回传的输出字符数 (防止死循环打印把内存/上下文打爆)
+MAX_CMD_OUTPUT_CHARS = 20000
 
 class SecurityError(Exception):
     pass
@@ -67,6 +71,20 @@ class WorkspaceManager:
         # 校验公共前缀必须为工作区本身
         if os.path.commonpath([ws_path, target_path]) != ws_path:
             raise SecurityError(f"安全沙箱限制：禁止访问工作区外部路径 ({relative_path})")
+
+        # 防符号链接逃逸: 逐级校验已存在的父目录真实路径仍在工作区内
+        try:
+            real_ws = os.path.realpath(ws_path)
+            probe = target_path
+            while not os.path.exists(probe) and probe != os.path.dirname(probe):
+                probe = os.path.dirname(probe)
+            real_probe = os.path.realpath(probe)
+            if os.path.commonpath([real_ws, real_probe]) != real_ws:
+                raise SecurityError(f"安全沙箱限制：禁止通过符号链接访问工作区外部 ({relative_path})")
+        except SecurityError:
+            raise
+        except Exception:
+            pass
 
         return target_path
 
@@ -164,34 +182,62 @@ class WorkspaceManager:
         ws_path = self.get_workspace_path(session_key, create=True)
         self.last_active[session_key] = time.time()
 
-        # 危险命令防御拦截
+        # 危险命令与宿主凭据路径防御拦截
         clean_cmd = command.strip()
-        blocked_patterns = [r"rm\s+-rf\s+/", r"mkfs", r":(){ :|:& };:", r">\s*/dev/sd"]
+        blocked_patterns = [
+            r"rm\s+-rf\s+/",
+            r"mkfs",
+            r":\(\)\{\s*:\|\:&\s*\};:",
+            r">\s*/dev/sd",
+            r"/home/[^/\s]+/\.env\b",
+            r"\.config/magpie",
+            r"auth_token\.txt",
+            r"/\.ssh/",
+            r"/etc/shadow",
+        ]
         for bp in blocked_patterns:
             if re.search(bp, clean_cmd):
-                return -1, "", "安全沙箱保护拦截：禁止执行高危系统级破坏命令。"
+                return -1, "", "安全沙箱保护拦截：禁止执行高危系统级破坏命令或读取宿主敏感凭据。"
 
-        env = os.environ.copy()
-        env["PWD"] = ws_path
-        env["WORKSPACE_ROOT"] = ws_path
+        # 隔离环境变量：仅注入最小运行环境，严禁把进程内的 API Key / Token 暴露给子进程
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": ws_path,
+            "TMPDIR": ws_path,
+            "PWD": ws_path,
+            "WORKSPACE_ROOT": ws_path,
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONUTF8": "1",
+        }
 
         proc = None
+        out_fh = tempfile.TemporaryFile()
+        err_fh = tempfile.TemporaryFile()
         try:
             # 开启新会话组 preexec_fn=os.setsid，便于超时彻底杀掉进程树
             proc = subprocess.Popen(
                 clean_cmd,
                 shell=True,
                 cwd=ws_path,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                stdout=out_fh,
+                stderr=err_fh,
                 env=env,
                 preexec_fn=os.setsid if hasattr(os, "setsid") else None
             )
 
-            stdout_text, stderr_text = proc.communicate(timeout=timeout)
+            proc.wait(timeout=timeout)
             ret_code = proc.returncode
-            return ret_code, stdout_text.strip(), stderr_text.strip()
+
+            # 输出落到临时文件后再有界读取, 避免超大输出占用内存
+            def _read_capped(fh):
+                fh.seek(0)
+                data = fh.read(MAX_CMD_OUTPUT_CHARS + 1).decode("utf-8", errors="replace")
+                if len(data) > MAX_CMD_OUTPUT_CHARS:
+                    data = data[:MAX_CMD_OUTPUT_CHARS] + f"\n...[输出过长，已截断至前 {MAX_CMD_OUTPUT_CHARS} 字符]..."
+                return data.strip()
+
+            return ret_code, _read_capped(out_fh), _read_capped(err_fh)
 
         except subprocess.TimeoutExpired:
             # 强杀进程组释放资源
@@ -201,13 +247,16 @@ class WorkspaceManager:
                         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                     else:
                         proc.kill()
-                    proc.communicate()
+                    proc.wait(timeout=3)
                 except Exception:
                     pass
             return -1, "", f"沙箱命令执行超时 (上限 {timeout} 秒)，进程已被强制终止并释放资源。"
 
         except Exception as e:
             return -1, "", f"执行命令发生异常: {e}"
+        finally:
+            out_fh.close()
+            err_fh.close()
 
     def cleanup_workspace(self, session_key: str) -> bool:
         """释放并彻底删除指定会话的工作区空间"""

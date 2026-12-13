@@ -97,6 +97,16 @@ def optimize_image_for_llm(raw_bytes: bytes) -> tuple[bytes, str]:
         print(f"[-] PIL 图像优化失败 ({e})，使用原始二进制兜底")
         return raw_bytes, "image/jpeg"
 
+_img_client = None
+
+
+def _get_img_client(timeout: float = 20.0) -> httpx.AsyncClient:
+    global _img_client
+    if _img_client is None or _img_client.is_closed:
+        _img_client = httpx.AsyncClient(timeout=timeout, verify=False, follow_redirects=True)
+    return _img_client
+
+
 async def fetch_image_as_base64(url: str, timeout: float = 20.0):
     clean_url = html.unescape(url).strip()
     if clean_url.startswith("data:image"):
@@ -112,7 +122,7 @@ async def fetch_image_as_base64(url: str, timeout: float = 20.0):
         try:
             with open(local_path, "rb") as f:
                 raw_data = f.read()
-            opt_data, mime = optimize_image_for_llm(raw_data)
+            opt_data, mime = await asyncio.to_thread(optimize_image_for_llm, raw_data)
             b64_data = base64.b64encode(opt_data).decode("utf-8")
             return f"data:{mime};base64,{b64_data}"
         except Exception as e:
@@ -128,14 +138,14 @@ async def fetch_image_as_base64(url: str, timeout: float = 20.0):
     }
 
     raw_bytes = None
-    # 1. 优先使用 httpx 异步客户端下载
+    # 1. 优先使用 httpx 异步连接池下载
     try:
-        async with httpx.AsyncClient(timeout=timeout, verify=False, follow_redirects=True) as http_client:
-            resp = await http_client.get(clean_url, headers=headers)
-            if resp.status_code == 200 and len(resp.content) > 0:
-                raw_bytes = resp.content
-            else:
-                print(f"[httpx 下载返回状态码: {resp.status_code}]: {clean_url}")
+        http_client = _get_img_client(timeout)
+        resp = await http_client.get(clean_url, headers=headers, timeout=timeout)
+        if resp.status_code == 200 and len(resp.content) > 0:
+            raw_bytes = resp.content
+        else:
+            print(f"[httpx 下载返回状态码: {resp.status_code}]: {clean_url}")
     except Exception as e:
         print(f"[httpx 下载异常] {e}: {clean_url}，尝试 urllib 兜底...")
 
@@ -150,7 +160,7 @@ async def fetch_image_as_base64(url: str, timeout: float = 20.0):
     if not raw_bytes:
         return None
 
-    # 3. 智能压缩与格式自适应
-    opt_bytes, mime = optimize_image_for_llm(raw_bytes)
+    # 3. 智能压缩与格式自适应 (放入线程池避免 Pillow 阻塞事件循环)
+    opt_bytes, mime = await asyncio.to_thread(optimize_image_for_llm, raw_bytes)
     b64_data = base64.b64encode(opt_bytes).decode("utf-8")
     return f"data:{mime};base64,{b64_data}"

@@ -138,7 +138,7 @@ def search_music_candidates_sync(keyword: str, limit: int = 6) -> List[Dict[str,
                 dur_sec = duration_sec % 60
                 dur_str = f"{dur_min}分{dur_sec:02d}秒" if duration_sec > 0 else "未知"
 
-                # 提取副歌起唱秒数
+                # 提取副歌起唱秒数 (酷我接口返回单位通常为毫秒，如 84346 => 84 秒)
                 pay_info = s.get("payInfo", {})
                 refrain_start = 0
                 if isinstance(pay_info, dict):
@@ -147,7 +147,17 @@ def search_music_candidates_sync(keyword: str, limit: int = 6) -> List[Dict[str,
                     except Exception:
                         refrain_start = 0
 
-                refrain_desc = "0秒 (副歌直接开门见山/无长前奏)" if refrain_start == 0 else f"{refrain_start}秒"
+                if refrain_start >= 1000 or (duration_sec > 0 and refrain_start > duration_sec):
+                    refrain_sec = int(round(refrain_start / 1000.0))
+                else:
+                    refrain_sec = refrain_start
+
+                if refrain_sec <= 0:
+                    refrain_desc = "0秒 (副歌直接开门见山/无长前奏)"
+                elif refrain_sec >= 60:
+                    refrain_desc = f"{refrain_sec // 60}分{refrain_sec % 60:02d}秒 ({refrain_sec}秒)"
+                else:
+                    refrain_desc = f"{refrain_sec}秒"
 
                 candidates.append({
                     "rid": rid,

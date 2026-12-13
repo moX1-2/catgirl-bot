@@ -12,8 +12,10 @@ from .config import (
     ENABLE_HEARTBEAT,
     HEARTBEAT_INTERVAL
 )
-from .onebot.client import ws_send, pending_requests
-from .handlers.dispatcher import process_message_event, process_notice_event
+from .onebot.client import call_api, pending_requests, drop_pending_requests
+from .handlers.dispatcher import process_message_event, process_notice_event, cleanup_idle_session_locks
+from .agent.history import chat_histories, cleanup_expired_sessions
+from .agent.ambient import ambient_chat_worker
 from .workspace import workspace_manager
 
 async def ws_receiver(ws, event_queue: asyncio.Queue):
@@ -46,24 +48,24 @@ async def event_worker(ws, event_queue: asyncio.Queue):
 
 
 async def workspace_cleaner_worker():
-    """定时沙箱工作区垃圾回收与资源释放协程 (每10分钟自动扫描释放超期空间)"""
+    """定时沙箱工作区、过期会话与空闲锁垃圾回收协程 (每10分钟执行一次)"""
     while True:
         await asyncio.sleep(600)
         try:
             workspace_manager.cleanup_expired_workspaces()
+            cleanup_expired_sessions()
+            cleanup_idle_session_locks(set(chat_histories.keys()))
         except Exception as e:
             print(f"[-] 垃圾回收异常: {e}")
 
 async def heartbeat_worker(ws):
-    """定时保活协程"""
+    """定时保活探测协程 (轻量 RPC 探测，不再向 BOT_QQ 发送无意义私聊消息)"""
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL)
         try:
-            payload = {
-                "action": "send_private_msg",
-                "params": {"user_id": int(BOT_QQ), "message": "[心跳保活] 阿橘正在深海/阳台晒太阳，一切正常喵~"}
-            }
-            await ws_send(ws, payload)
+            resp = await call_api(ws, "get_status", {}, timeout=5.0)
+            if not resp or resp.get("status") != "ok":
+                print(f"[-] OneBot 心跳探测异常: {resp}")
         except Exception as e:
             print(f"[-] 发送心跳异常: {e}")
 
@@ -73,18 +75,25 @@ async def main():
     while True:
         try:
             async with websockets.connect(ONEBOT_WS_URI, ping_interval=20, ping_timeout=10) as ws:
-                print(f"[+] 成功连接 NapCat OneBot (ws://127.0.0.1:3001)！")
-                print(f"[+] DSH 模块化架构已加载 (UTC+8墙钟 / Tavily多Key搜索 / 私聊限速 / 戳一戳互动 / 10轮自反思视觉)")
+                drop_pending_requests()
+                print(f"[+] 成功连接 OneBot 11 ({ONEBOT_WS_URI})！")
+                print(f"[+] DSH 模块化架构已加载 (UTC+8墙钟 / Tavily多Key搜索 / 私聊限速 / 工作区鉴权 / 定时水群)")
                 event_queue = asyncio.Queue()
                 receiver_task = asyncio.create_task(ws_receiver(ws, event_queue))
                 worker_task = asyncio.create_task(event_worker(ws, event_queue))
                 cleaner_task = asyncio.create_task(workspace_cleaner_worker())
-                tasks_to_wait = [receiver_task, worker_task, cleaner_task]
+                ambient_task = asyncio.create_task(ambient_chat_worker(ws))
+                tasks_to_wait = [receiver_task, worker_task, cleaner_task, ambient_task]
                 if ENABLE_HEARTBEAT:
                     tasks_to_wait.append(asyncio.create_task(heartbeat_worker(ws)))
-                await asyncio.wait(tasks_to_wait, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(tasks_to_wait, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    # 后台协程异常退出时必须显式取出异常, 否则会被静默吞掉
+                    if not t.cancelled() and t.exception():
+                        print(f"[-] 后台任务异常退出: {t.exception()!r}")
                 for t in tasks_to_wait:
                     t.cancel()
+                await asyncio.gather(*tasks_to_wait, return_exceptions=True)
         except Exception as e:
             print(f"[-] 连接断开或重试中: {e}，5秒后自动重连...")
             await asyncio.sleep(5)

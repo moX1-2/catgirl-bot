@@ -10,9 +10,10 @@ import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
-from ..config import MODEL_NAME, TAVILY_KEYS, ADMIN_QQ
-from ..limiter import search_limiter, blacklist_manager
+from ..config import MODEL_NAME, TAVILY_KEYS, ADMIN_QQ, IMAGE_GEN_ENABLED, LLM_REASONING_EFFORT
+from ..limiter import search_limiter, blacklist_manager, workspace_auth
 from ..agent.history import get_active_session_count, clear_session_history
+from ..agent.ambient import ambient_manager
 from ..onebot.client import cached_friend_ids, ws_send
 from ..tools.tts import generate_speech
 from ..tools.music import search_and_download_music
@@ -23,7 +24,7 @@ def build_help_message(is_admin: bool = False) -> str:
         "✨ 【小橘/喵喵 Bot 功能指南】 ✨",
         "------------------------------------",
         "🐾 基础对话：",
-        "  · 群聊：@小橘 或包含“小橘/阿橘/猫猫/大肥鱼”触发交流",
+        "  · 群聊：@小橘 或包含“小橘/阿橘/橘宝/猫猫/喵喵”触发交流",
         "  · 私聊：直接发送消息即可畅聊（陌生人保护 5条/分钟）",
         "",
         "🎵 纯原声音乐点歌 (极简无风控语音模式)：",
@@ -43,9 +44,9 @@ def build_help_message(is_admin: bool = False) -> str:
         "  · 发送图片、长截屏、表情包或图包，阿橘自动识图分析",
         "  · 支持穿透解析嵌套合并转发图包与多层回复引用！",
         "",
-        "🎨 双引擎绘图与渲染：",
-        "  · 方案A：SVG 矢量制图（流程图、架构图、卡片图表）",
-        "  · 方案B：gemini-3.1-flash-image 并发双候选自检比选 AI 生图",
+        "🎨 绘图与渲染：",
+        "  · SVG 矢量制图（流程图、架构图、卡片图表）",
+        *( ["  · AI 生图：并发生成双候选图供自检比选"] if IMAGE_GEN_ENABLED else ["  · AI 生图：维护中，暂时下线喵"] ),
         "",
         "🌐 实时联网检索：",
         "  · 询问最新时事、今日天气、技术热点时自主调用 Tavily 搜索（带流量保护）",
@@ -68,6 +69,8 @@ def build_help_message(is_admin: bool = False) -> str:
             "  · /ban <QQ>      - 拉黑指定 QQ，彻底静默防 Bot 回声与刷屏",
             "  · /unban <QQ>    - 解封指定 QQ",
             "  · /blacklist     - 查看当前已拉黑的 QQ 清单",
+            "  · /ws allow|revoke|list [QQ] - 管理沙箱工作区使用权限",
+            "  · /水群 开|关|全局开|全局关|状态 - 控制定时主动冒泡",
             "  · /restart       - 安全重启阿橘服务"
         ])
     return "\n".join(lines)
@@ -79,6 +82,8 @@ def get_system_status_text() -> str:
     active_sessions = get_active_session_count()
     total_cached_friends = len(cached_friend_ids)
     blocked_count = len(blacklist_manager.list_all())
+    ws_auth_count = len(workspace_auth.list_all())
+    effort_label = LLM_REASONING_EFFORT or "默认"
     
     mem_info = "未知"
     try:
@@ -102,12 +107,14 @@ def get_system_status_text() -> str:
         f"🕒 当前北京时间: {now_str}\n"
         f"💻 宿主环境: Linux\n"
         f"📊 系统内存负载: {mem_info}\n"
-        f"🧠 当前大模型: {MODEL_NAME}\n"
+        f"🧠 当前大模型: {MODEL_NAME} (思考强度: {effort_label})\n"
         f"💬 活跃对话会话数: {active_sessions} 个\n"
         f"👥 已同步好友数: {total_cached_friends} 人\n"
+        f"🔐 工作区授权用户: {ws_auth_count} 人\n"
+        f"🫧 定时水群状态: {'开启' if ambient_manager.global_enabled else '关闭'}\n"
         f"🚫 已拉黑屏蔽对象: {blocked_count} 个\n"
         f"🌐 联网搜索备用池: {len(TAVILY_KEYS)} 个密钥\n"
-        f"🛡️ 看门狗巡检: qq-watchdog.service 运行中\n"
+        f"🛡️ 服务守护: systemd (catgirl + luckylillia + magpie)\n"
         f"------------------------------------\n"
         f"一切运行正常，阿橘身心健康喵！🐾"
     )
@@ -196,7 +203,12 @@ async def handle_admin_or_help(
         args = parts[1:] if len(parts) > 1 else []
 
         if not is_admin:
-            if op in ["/status", "/clear", "/search", "/restart", "/ban", "/block", "/unban", "/unblock", "/blacklist", "/拉黑", "/解封", "/黑名单", "/重置", "/状态"]:
+            if op in [
+                "/status", "/clear", "/search", "/restart",
+                "/ban", "/block", "/unban", "/unblock", "/blacklist",
+                "/拉黑", "/解封", "/黑名单", "/重置", "/状态",
+                "/ws", "/工作区", "/ambient", "/水群",
+            ]:
                 await send_reply("喵呜？这是管理员主人的专属指令，你还没有权限使用喵~ (=｀ω´=)")
                 return True
         else:
@@ -256,6 +268,64 @@ async def handle_admin_or_help(
                     msg = f"🚫 【当前屏蔽黑名单列表 (共 {len(blocked)} 人)】:\n" + "\n".join(f"  · {qq}" for qq in blocked)
                     await send_reply(msg)
                 return True
+            elif op in ["/ws", "/工作区"]:
+                sub = args[0].lower() if args else "list"
+                if sub in ("allow", "add", "授权"):
+                    if len(args) < 2:
+                        await send_reply("格式错误喵！请使用: /ws allow <QQ号>")
+                        return True
+                    target_qq = re.sub(r"\D", "", args[1])
+                    if not target_qq:
+                        await send_reply("请输入有效的数字 QQ 号喵！")
+                        return True
+                    workspace_auth.allow(target_qq)
+                    await send_reply(f"🔐 已授权 QQ: {target_qq} 使用沙箱工作区读写与运行工具喵~")
+                    return True
+                elif sub in ("revoke", "del", "remove", "撤销"):
+                    if len(args) < 2:
+                        await send_reply("格式错误喵！请使用: /ws revoke <QQ号>")
+                        return True
+                    target_qq = re.sub(r"\D", "", args[1])
+                    if target_qq == str(ADMIN_QQ):
+                        await send_reply("管理员默认拥有工作区权限，无法撤销喵~")
+                        return True
+                    if workspace_auth.revoke(target_qq):
+                        await send_reply(f"✅ 已撤销 QQ: {target_qq} 的工作区动态授权喵~")
+                    else:
+                        await send_reply(f"QQ: {target_qq} 不在动态授权列表中喵。")
+                    return True
+                else:
+                    users = workspace_auth.list_all()
+                    msg = f"🔐 【已授权使用工作区的 QQ 清单 (共 {len(users)} 人)】:\n" + "\n".join(f"  · {qq}" for qq in users)
+                    await send_reply(msg)
+                    return True
+            elif op in ["/ambient", "/水群"]:
+                sub = args[0].lower() if args else "status"
+                if sub in ("on", "enable", "开", "开启"):
+                    if not group_id:
+                        await send_reply("请在群聊中使用 /水群 开，或使用 /水群 全局开 喵~")
+                        return True
+                    ambient_manager.set_group_enabled(group_id, True)
+                    await send_reply(f"🫧 已开启本群 ({group_id}) 的定时冒泡水群喵~")
+                    return True
+                elif sub in ("off", "disable", "关", "关闭"):
+                    if not group_id:
+                        await send_reply("请在群聊中使用 /水群 关，或使用 /水群 全局关 喵~")
+                        return True
+                    ambient_manager.set_group_enabled(group_id, False)
+                    await send_reply(f"🤫 已在本群 ({group_id}) 静默关闭定时冒泡水群喵~")
+                    return True
+                elif sub in ("global_on", "全局开"):
+                    ambient_manager.set_global_enabled(True)
+                    await send_reply("🫧 已全局开启定时冒泡水群功能喵~")
+                    return True
+                elif sub in ("global_off", "全局关"):
+                    ambient_manager.set_global_enabled(False)
+                    await send_reply("🤫 已全局关闭定时冒泡水群功能喵~")
+                    return True
+                else:
+                    await send_reply(ambient_manager.get_status_text(group_id=group_id))
+                    return True
             elif op in ["/restart", "/重启"]:
                 await send_reply("收到管理员重启指令喵！阿橘正在执行自愈重启，马上回来~ 🐾")
                 sys.exit(0)

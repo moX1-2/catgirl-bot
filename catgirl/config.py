@@ -5,6 +5,7 @@
 """
 
 import os
+import uuid
 
 # 自动寻找并加载 .env 配置文件 (兼容本地开发与生产部署)
 _possible_env_paths = [
@@ -33,9 +34,32 @@ MODEL_NAME = os.getenv("LLM_MODEL_NAME", "gemini-3.8-flash-medium")
 IMAGE_GEN_MODEL = os.getenv("IMAGE_GEN_MODEL", "gemini-3.1-flash-image")  # AI 绘图生图大模型
 IMAGE_GEN_MAX_PER_MINUTE = int(os.getenv("IMAGE_GEN_MAX_PER_MINUTE", "8"))  # 1分钟最多 8 张图片配额
 IMAGE_GEN_CANDIDATES = int(os.getenv("IMAGE_GEN_CANDIDATES", "2"))        # 每次并发生成 2 张候选图供视觉自检比选
+# AI 生图功能总开关 (默认关闭: 上游生图模型源不可用。恢复时在 .env 设 IMAGE_GEN_ENABLED=true 重启即可)
+IMAGE_GEN_ENABLED = os.getenv("IMAGE_GEN_ENABLED", "false").lower() in ("true", "1", "yes")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "60.0"))  # 异步请求超时时间 (秒)
 LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "1"))
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "4096"))
+LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "medium").strip().lower()
 LLM_PROTOCOL = os.getenv("LLM_PROTOCOL", "google").lower()  # "google" (推荐: 支持原生视频/原生音频/思维链) | "openai" (通用兼容)
+AGENT_MAX_TOOL_ROUNDS = int(os.getenv("AGENT_MAX_TOOL_ROUNDS", "8"))
+BILIBILI_VIDEO_ENABLED = os.getenv("BILIBILI_VIDEO_ENABLED", "true").lower() in ("true", "1", "yes")
+BILIBILI_VIDEO_MAX_FRAMES = int(os.getenv("BILIBILI_VIDEO_MAX_FRAMES", "12"))
+LLM_RATE_LIMIT_RETRIES = int(os.getenv("LLM_RATE_LIMIT_RETRIES", "4"))  # 429/5xx 最大重试次数
+LLM_RETRY_BASE_DELAY = float(os.getenv("LLM_RETRY_BASE_DELAY", "2.0"))  # 首次退避等待 (秒)
+LLM_RETRY_MAX_DELAY = float(os.getenv("LLM_RETRY_MAX_DELAY", "20.0"))   # 单次退避上限 (秒)
+LLM_RETRY_JITTER = float(os.getenv("LLM_RETRY_JITTER", "0.2"))           # 随机抖动比例 (0~1)
+LLM_MAX_CONCURRENCY = int(os.getenv("LLM_MAX_CONCURRENCY", "1"))         # 同一进程同时发往上游的请求数
+LLM_FALLBACK_ENABLED = os.getenv("LLM_FALLBACK_ENABLED", "true").lower() in ("true", "1", "yes")
+LLM_FALLBACK_API_KEY = os.getenv("LLM_FALLBACK_API_KEY", API_KEY)
+LLM_FALLBACK_BASE_URL = os.getenv("LLM_FALLBACK_BASE_URL", "https://opencode.ai/inference/go/openai/v1")
+LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "deepseek-v4.1-flash")
+LLM_FALLBACK_COOLDOWN = float(os.getenv("LLM_FALLBACK_COOLDOWN", "60.0"))
+
+# 上游网关鉴权方言与路由头 (适配官方 / 中转 / opencode zen·go 等不同网关)
+LLM_AUTH_STYLE = os.getenv("LLM_AUTH_STYLE", "query").lower()     # "query" => ?key=xxx | "bearer" => Authorization: Bearer
+LLM_SESSION_HEADER = os.getenv("LLM_SESSION_HEADER", "").strip()  # 上游强制要求的会话路由头名, 如 x-opencode-session
+LLM_EXTRA_HEADERS = os.getenv("LLM_EXTRA_HEADERS", "").strip()    # 额外请求头 (JSON 字符串), 如 {"X-Foo": "bar"}
+LLM_SESSION_ID = os.getenv("LLM_SESSION_ID", "").strip() or uuid.uuid4().hex  # 会话 ID (进程内固定, 便于上游路由与缓存命中)
 
 # QQ 与 OneBot 11 协议配置
 BOT_QQ = os.getenv("BOT_QQ", "")
@@ -84,6 +108,18 @@ WORKSPACE_MAX_FILE_SIZE_MB = int(os.getenv("WORKSPACE_MAX_FILE_SIZE_MB", "5"))  
 WORKSPACE_MAX_TOTAL_MB = int(os.getenv("WORKSPACE_MAX_TOTAL_MB", "30"))          # 单工作区总额 30MB
 WORKSPACE_CMD_TIMEOUT_SEC = float(os.getenv("WORKSPACE_CMD_TIMEOUT_SEC", "15.0")) # 命令执行超时 15秒
 WORKSPACE_TTL_SECONDS = int(os.getenv("WORKSPACE_TTL_SECONDS", "1800"))           # 闲置半小时自动彻底清理释放
+_ws_allowed_raw = os.getenv("WORKSPACE_ALLOWED_USERS", "")
+WORKSPACE_ALLOWED_USERS = [x.strip() for x in _ws_allowed_raw.split(",") if x.strip()]
+
+# 定时群聊主动冒泡 ("水群") 配置 (UTC+8 12:00 ~ 次日 01:00, 默认每分钟 1/60 概率, 冷却 3 分钟)
+AMBIENT_CHAT_ENABLED = os.getenv("AMBIENT_CHAT_ENABLED", "true").lower() in ("true", "1", "yes")
+AMBIENT_CHAT_START_HOUR = int(os.getenv("AMBIENT_CHAT_START_HOUR", "12"))
+AMBIENT_CHAT_END_HOUR = int(os.getenv("AMBIENT_CHAT_END_HOUR", "1"))
+AMBIENT_CHAT_INTERVAL_SECONDS = int(os.getenv("AMBIENT_CHAT_INTERVAL_SECONDS", "60"))
+AMBIENT_CHAT_PROBABILITY = float(os.getenv("AMBIENT_CHAT_PROBABILITY", str(1.0 / 60.0)))
+AMBIENT_CHAT_COOLDOWN_SECONDS = int(os.getenv("AMBIENT_CHAT_COOLDOWN_SECONDS", "180"))
+_ambient_groups_raw = os.getenv("AMBIENT_CHAT_GROUPS", "")
+AMBIENT_CHAT_GROUPS = [x.strip() for x in _ambient_groups_raw.split(",") if x.strip()]
 
 # 速率限制配置
 TAVILY_MAX_PER_MINUTE = int(os.getenv("TAVILY_MAX_PER_MINUTE", "10"))
@@ -91,4 +127,4 @@ TAVILY_MIN_INTERVAL = float(os.getenv("TAVILY_MIN_INTERVAL", "1.0"))
 DM_LIMIT_PER_MINUTE = int(os.getenv("DM_LIMIT_PER_MINUTE", "5"))
 
 # 关键词唤醒概率
-FISH_TRIGGER_PROBABILITY = float(os.getenv("FISH_TRIGGER_PROBABILITY", "0.3"))  # 「鱼」关键词 30% 概率触发
+FISH_TRIGGER_PROBABILITY = float(os.getenv("FISH_TRIGGER_PROBABILITY", "0.0"))  # 「鱼」关键词概率唤醒 (已停用置 0, 节约额度; 触发逻辑见 dispatcher.py)

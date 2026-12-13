@@ -57,3 +57,22 @@ def get_active_session_count() -> int:
     """返回当前未过期的活跃会话数"""
     now = time.time()
     return sum(1 for v in chat_histories.values() if now - v.get("last_time", 0) <= SESSION_EXPIRE_SECONDS)
+
+
+def cleanup_expired_sessions() -> int:
+    """主动清理已过期的内存会话历史并释放对应沙箱工作区，防止长期运行内存增长"""
+    now = time.time()
+    expired_keys = [
+        k for k, v in list(chat_histories.items())
+        if now - v.get("last_time", 0) > SESSION_EXPIRE_SECONDS
+    ]
+    for k in expired_keys:
+        chat_histories.pop(k, None)
+        try:
+            from ..workspace import workspace_manager
+            workspace_manager.cleanup_workspace(k)
+        except Exception:
+            pass
+    if expired_keys:
+        print(f"[+] 自动清理 {len(expired_keys)} 个过期会话记忆")
+    return len(expired_keys)

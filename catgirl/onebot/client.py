@@ -19,6 +19,14 @@ async def ws_send(ws, payload: dict):
     async with ws_send_lock:
         await ws.send(json.dumps(payload))
 
+
+def drop_pending_requests():
+    """连接重建时清空挂起的 RPC 等待队列, 防止断线期间请求堆积泄漏"""
+    count = len(pending_requests)
+    pending_requests.clear()
+    if count:
+        print(f"[*] 已清理 {count} 个断线期间挂起的 OneBot 请求")
+
 async def call_api(ws, action: str, params: dict, timeout: float = 8.0) -> Optional[dict]:
     """发起 OneBot RPC 异步请求并等待 echo 响应返回"""
     echo = f"{action}_{uuid.uuid4().hex[:8]}"

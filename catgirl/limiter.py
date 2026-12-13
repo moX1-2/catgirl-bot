@@ -9,7 +9,14 @@ import json
 import time
 from collections import defaultdict, deque
 from typing import Set, List
-from .config import TAVILY_MAX_PER_MINUTE, TAVILY_MIN_INTERVAL, DM_LIMIT_PER_MINUTE, IMAGE_GEN_MAX_PER_MINUTE
+from .config import (
+    TAVILY_MAX_PER_MINUTE,
+    TAVILY_MIN_INTERVAL,
+    DM_LIMIT_PER_MINUTE,
+    IMAGE_GEN_MAX_PER_MINUTE,
+    ADMIN_QQ,
+    WORKSPACE_ALLOWED_USERS,
+)
 
 class TavilySearchRateLimiter:
     """搜索速率限制器：1 分钟最多 10 次，且保证最小间隔"""
@@ -116,8 +123,74 @@ class BlacklistManager:
     def list_all(self) -> List[str]:
         return sorted(list(self.blocked_users))
 
+
+class WorkspaceAuthManager:
+    """持久化沙箱工作区权限管理器 (仅 ADMIN_QQ 与白名单用户可用)"""
+    def __init__(self, file_path=None):
+        if file_path is None:
+            file_path = os.getenv(
+                "WORKSPACE_ALLOWLIST_FILE",
+                os.path.join(os.path.dirname(__file__), "workspace_allowlist.json"),
+            )
+        self.file_path = file_path
+        self.allowed_users: Set[str] = set()
+        self.load()
+
+    def load(self):
+        if os.path.isfile(self.file_path):
+            try:
+                with open(self.file_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        self.allowed_users = set(str(x).strip() for x in data if str(x).strip())
+            except Exception as e:
+                print(f"[-] 读取工作区白名单失败: {e}")
+
+    def save(self):
+        try:
+            with open(self.file_path, "w", encoding="utf-8") as f:
+                json.dump(sorted(list(self.allowed_users)), f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[-] 保存工作区白名单失败: {e}")
+
+    def is_authorized(self, user_id: str) -> bool:
+        u = str(user_id).strip()
+        if not u:
+            return False
+        if ADMIN_QQ and u == str(ADMIN_QQ).strip():
+            return True
+        if u in WORKSPACE_ALLOWED_USERS:
+            return True
+        return u in self.allowed_users
+
+    def allow(self, user_id: str) -> bool:
+        u = str(user_id).strip()
+        if not u:
+            return False
+        if u not in self.allowed_users:
+            self.allowed_users.add(u)
+            self.save()
+            return True
+        return False
+
+    def revoke(self, user_id: str) -> bool:
+        u = str(user_id).strip()
+        if u in self.allowed_users:
+            self.allowed_users.remove(u)
+            self.save()
+            return True
+        return False
+
+    def list_all(self) -> List[str]:
+        combined = set(self.allowed_users) | set(WORKSPACE_ALLOWED_USERS)
+        if ADMIN_QQ and str(ADMIN_QQ).strip():
+            combined.add(str(ADMIN_QQ).strip())
+        return sorted(combined)
+
+
 # 模块单例
 search_limiter = TavilySearchRateLimiter()
 dm_limiter = DmRateLimiter()
 blacklist_manager = BlacklistManager()
 image_limiter = ImageGenerationRateLimiter()
+workspace_auth = WorkspaceAuthManager()
