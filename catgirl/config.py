@@ -45,6 +45,7 @@ AGENT_MAX_TOOL_ROUNDS = int(os.getenv("AGENT_MAX_TOOL_ROUNDS", "8"))
 BILIBILI_VIDEO_ENABLED = os.getenv("BILIBILI_VIDEO_ENABLED", "true").lower() in ("true", "1", "yes")
 BILIBILI_VIDEO_MAX_FRAMES = int(os.getenv("BILIBILI_VIDEO_MAX_FRAMES", "9"))
 BILIBILI_VIDEO_MODEL = os.getenv("BILIBILI_VIDEO_MODEL", "").strip()
+BILIBILI_VIDEO_TIMEOUT = float(os.getenv("BILIBILI_VIDEO_TIMEOUT", "180.0"))
 LLM_RATE_LIMIT_RETRIES = int(os.getenv("LLM_RATE_LIMIT_RETRIES", "4"))  # 429/5xx 最大重试次数
 LLM_RETRY_BASE_DELAY = float(os.getenv("LLM_RETRY_BASE_DELAY", "2.0"))  # 首次退避等待 (秒)
 LLM_RETRY_MAX_DELAY = float(os.getenv("LLM_RETRY_MAX_DELAY", "20.0"))   # 单次退避上限 (秒)

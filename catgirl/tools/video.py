@@ -28,6 +28,7 @@ from ..config import (
     LLM_PROTOCOL,
     BILIBILI_VIDEO_MAX_FRAMES,
     BILIBILI_VIDEO_MODEL,
+    BILIBILI_VIDEO_TIMEOUT,
 )
 from ..agent.endpoint import build_google_endpoint
 from ..agent.client import get_llm_client
@@ -437,6 +438,7 @@ async def _analyze_via_openai_vision(
         max_tokens=1200,
         temperature=0.8,
         reasoning_effort="low",
+        timeout=BILIBILI_VIDEO_TIMEOUT,
     )
     output_text = (resp.choices[0].message.content or "").strip()
     if not output_text:
@@ -493,7 +495,11 @@ async def analyze_bilibili_video(url: str, focus_prompt: Optional[str] = None) -
 
             print(f"[*] 正在将瘦身后的视频 ({len(b64_video)} Base64字符) 提交给 {MODEL_NAME} 深度审阅...")
             r_gen = await asyncio.to_thread(
-                requests.post, api_endpoint, json=payload, headers=api_headers, timeout=80
+                requests.post,
+                api_endpoint,
+                json=payload,
+                headers=api_headers,
+                timeout=max(80, int(BILIBILI_VIDEO_TIMEOUT)),
             )
             if r_gen.status_code != 200:
                 return f"视频视觉解析未成功 (状态码 {r_gen.status_code}): {r_gen.text[:200]}"
