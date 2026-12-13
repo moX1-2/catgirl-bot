@@ -651,6 +651,12 @@ class FallbackCompletionsAdapter:
             "RateLimitError",
         }
 
+    @staticmethod
+    def _is_timeout_error(exc: Exception) -> bool:
+        if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+            return True
+        return type(exc).__name__ == "APITimeoutError"
+
     async def create(
         self,
         model: str,
@@ -671,15 +677,22 @@ class FallbackCompletionsAdapter:
             except Exception as exc:
                 if not self._should_fallback(exc):
                     raise
-                self._primary_blocked_until = loop.time() + self.cooldown_seconds
-                print(
-                    f"[LLM 切换] 主模型 {self.primary_model} 不可用: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                print(
-                    f"[LLM 切换] 自动切换到 {self.fallback_model}，"
-                    f"主模型冷却 {self.cooldown_seconds:.0f} 秒"
-                )
+                # 单次请求超时 (如超大图片/长推理) 仅对本次请求切备用模型，不把主模型拉入全局冷却，避免误伤其他并发会话
+                if self._is_timeout_error(exc):
+                    print(
+                        f"[LLM 切换] 本次请求主模型 {self.primary_model} 超时，"
+                        f"单次降级到 {self.fallback_model} (不触发全局冷却)"
+                    )
+                else:
+                    self._primary_blocked_until = loop.time() + self.cooldown_seconds
+                    print(
+                        f"[LLM 切换] 主模型 {self.primary_model} 不可用: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    print(
+                        f"[LLM 切换] 自动切换到 {self.fallback_model}，"
+                        f"主模型冷却 {self.cooldown_seconds:.0f} 秒"
+                    )
         else:
             remaining = max(0.0, self._primary_blocked_until - now)
             print(

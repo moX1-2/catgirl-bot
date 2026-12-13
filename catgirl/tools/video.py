@@ -27,6 +27,7 @@ from ..config import (
     MODEL_NAME,
     LLM_PROTOCOL,
     BILIBILI_VIDEO_MAX_FRAMES,
+    BILIBILI_VIDEO_MODEL,
 )
 from ..agent.endpoint import build_google_endpoint
 from ..agent.client import get_llm_client
@@ -231,10 +232,10 @@ def _probe_duration_sec(video_path: Path, fallback_duration: int) -> float:
 def _compose_storyboard_grids(
     frame_items: List[Tuple[str, Path]],
     cols: int = 3,
-    rows: int = 2,
-    tile_w: int = 360,
+    rows: int = 3,
+    tile_w: int = 320,
 ) -> List[Tuple[str, str]]:
-    """将多张抽帧按时间顺序拼接成 3x2 分镜拼图，每格左上角印制 [MM:SS] 时间戳"""
+    """将多张抽帧按时间顺序拼接成 3x3 紧凑分镜拼图，每格左上角印制 [MM:SS] 时间戳"""
     if not frame_items:
         return []
 
@@ -429,10 +430,11 @@ async def _analyze_via_openai_vision(
         content_parts.append({"type": "image_url", "image_url": {"url": cover_b64}})
 
     client = get_llm_client()
+    target_model = BILIBILI_VIDEO_MODEL or MODEL_NAME
     resp = await client.chat.completions.create(
-        model=MODEL_NAME,
+        model=target_model,
         messages=[{"role": "user", "content": content_parts}],
-        max_tokens=1600,
+        max_tokens=1200,
         temperature=0.8,
         reasoning_effort="low",
     )
