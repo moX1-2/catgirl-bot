@@ -70,42 +70,39 @@ GENERATE_IMAGE_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "generate_image",
-        "description": "【方案B：AI 绘画大模型 (gemini-3.1-flash-image 结构化生图引擎)】并发生成 2 张候选图供视觉自检比选 (Best-of-N)。采用结构化字段由你直接指定画面类别、主体、动作与场景，系统将自动确定性加载对应领域的物理与解剖守卫！",
+        "description": "AI 生图与参考图编辑工具：支持纯文本生成 2K 高清图像，也支持传入 1~3 张参考图进行局部改图、提取角色/画风特征重绘或多图融合。出图后会回传预览图供视觉自检，每轮仅在发现明显畸形、错字或严重偏题时允许重修 1 次。",
         "parameters": {
             "type": "object",
             "properties": {
-                "category": {
-                    "type": "string",
-                    "enum": [
-                        "sports_athletics",
-                        "multi_character_intimate",
-                        "single_character_portrait",
-                        "general_anime_art"
-                    ],
-                    "description": "画面语义分类 (至关重要！): sports_athletics(球类/运动竞技，将自动激活严格单球物理守卫); multi_character_intimate(双人/多人亲密互动，如接吻/拥抱，自动激活侧颜防融化与肢体防粘连守卫); single_character_portrait(单人立绘，激活动态姿态与电影构图); general_anime_art(通用插画/风景)"
-                },
-                "subject": {
-                    "type": "string",
-                    "description": "画面核心主体（如：昔涟与爱莉希雅、流萤、琪亚娜与芽衣）"
-                },
-                "action_and_pose": {
-                    "type": "string",
-                    "description": "角色的生动具体动作与姿态（如：昔涟飞身扑救、爱莉希雅起跳扣杀；双人亲吻必须采用侧颜视角 profile view 避免五官融化）"
-                },
-                "setting_and_scene": {
-                    "type": "string",
-                    "description": "用户指定的具体背景与环境（如：夏日阳光沙滩排球场、微风草地、夕阳天台），背景会被严格锁定，防止被参考图污染！"
-                },
-                "reference_image_url": {
-                    "type": "string",
-                    "description": "官方参考图 HTTP/HTTPS 直链（用于角色发型/配色对齐，背景会被自动隔离）"
-                },
                 "prompt": {
                     "type": "string",
-                    "description": "补充的画面氛围、光影与英文细节提示词（可选）"
+                    "description": "清晰具体的画面描述（支持中英文）。使用参考图时用 图1、图2、图3 指代对应参考图，并明确写清「要改什么 / 要提取什么特征」以及「哪些元素保持不变」。"
+                },
+                "reference_image_indices": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "引用本轮消息中的 [输入图 N] 编号列表（从 1 开始，最多 3 张，如 [1] 或 [1, 2]）。改图或参考群友发的图时必传！"
+                },
+                "reference_image_urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "外部 HTTP/HTTPS 参考图直链列表（如搜索到的角色设定图，与 indices 合计最多 3 张）。"
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "enum": ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"],
+                    "description": "目标画面宽高比，默认 auto（由模型或参考图自动决定）。"
+                },
+                "is_revision": {
+                    "type": "boolean",
+                    "description": "仅在对刚生成的图进行视觉自检并发现明显瑕疵时设为 true（每轮最多重修 1 次）。"
+                },
+                "edit_last_generated": {
+                    "type": "boolean",
+                    "description": "当 is_revision=true 时生效：设为 true 会把刚生成的图作为 图1 送去局部修补；设为 false 则从头重画。"
                 }
             },
-            "required": ["category", "subject", "action_and_pose"]
+            "required": ["prompt"]
         }
     }
 }

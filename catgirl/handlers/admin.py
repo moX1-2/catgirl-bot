@@ -7,16 +7,26 @@
 import sys
 import time
 import re
+import html
 from datetime import datetime, timezone, timedelta
-from typing import Optional
+from typing import Optional, List
 
-from ..config import MODEL_NAME, TAVILY_KEYS, ADMIN_QQ, IMAGE_GEN_ENABLED, LLM_REASONING_EFFORT
-from ..limiter import search_limiter, blacklist_manager, workspace_auth
+from ..config import (
+    MODEL_NAME,
+    TAVILY_KEYS,
+    ADMIN_QQ,
+    IMAGE_GEN_ENABLED,
+    IMAGE_GEN_MAX_REF_IMAGES,
+    LLM_REASONING_EFFORT,
+)
+from ..limiter import search_limiter, blacklist_manager, workspace_auth, image_limiter
 from ..agent.history import get_active_session_count, clear_session_history
 from ..agent.ambient import ambient_manager
-from ..onebot.client import cached_friend_ids, ws_send
+from ..onebot.client import cached_friend_ids, ws_send, call_api
+from ..onebot.parser import get_msg_content
 from ..tools.tts import generate_speech
 from ..tools.music import search_and_download_music
+from ..tools.paint import generate_image_minimax
 
 def build_help_message(is_admin: bool = False) -> str:
     """生成功能帮助与操作指引菜单"""
@@ -46,7 +56,14 @@ def build_help_message(is_admin: bool = False) -> str:
         "",
         "🎨 绘图与渲染：",
         "  · SVG 矢量制图（流程图、架构图、卡片图表）",
-        *( ["  · AI 生图：并发生成双候选图供自检比选"] if IMAGE_GEN_ENABLED else ["  · AI 生图：维护中，暂时下线喵"] ),
+        *(
+            [
+                "  · AI 生图与改图：自然对话或 /画图、/改图 描述（支持附图/引用图，2K 高清，全服每日 10 张）",
+                "  · 查看剩余次数：/画图额度",
+            ]
+            if IMAGE_GEN_ENABLED
+            else ["  · AI 生图：维护中，暂时下线喵"]
+        ),
         "",
         "🌐 实时联网检索：",
         "  · 询问最新时事、今日天气、技术热点时自主调用 Tavily 搜索（带流量保护）",
@@ -70,6 +87,7 @@ def build_help_message(is_admin: bool = False) -> str:
             "  · /unban <QQ>    - 解封指定 QQ",
             "  · /blacklist     - 查看当前已拉黑的 QQ 清单",
             "  · /ws allow|revoke|list [QQ] - 管理沙箱工作区使用权限",
+            "  · /画图额度 [重置] - 查看或重置今日 AI 生图/重修额度",
             "  · /水群 开|关|全局开|全局关|状态 - 控制定时主动冒泡",
             "  · /restart       - 安全重启阿橘服务"
         ])
@@ -84,6 +102,14 @@ def get_system_status_text() -> str:
     blocked_count = len(blacklist_manager.list_all())
     ws_auth_count = len(workspace_auth.list_all())
     effort_label = LLM_REASONING_EFFORT or "默认"
+    img_stat = image_limiter.get_status()
+    img_line = (
+        f"🎨 今日生图额度: {img_stat['gen_used']}/{img_stat['daily_limit']} | "
+        f"重修 {img_stat['revise_used']}/{img_stat['daily_revise_limit']} "
+        f"(管理员: {img_stat['admin_gen_used']}+{img_stat['admin_revise_used']})"
+        if IMAGE_GEN_ENABLED
+        else "🎨 AI 生图状态: 维护关闭"
+    )
     
     mem_info = "未知"
     try:
@@ -111,6 +137,7 @@ def get_system_status_text() -> str:
         f"💬 活跃对话会话数: {active_sessions} 个\n"
         f"👥 已同步好友数: {total_cached_friends} 人\n"
         f"🔐 工作区授权用户: {ws_auth_count} 人\n"
+        f"{img_line}\n"
         f"🫧 定时水群状态: {'开启' if ambient_manager.global_enabled else '关闭'}\n"
         f"🚫 已拉黑屏蔽对象: {blocked_count} 个\n"
         f"🌐 联网搜索备用池: {len(TAVILY_KEYS)} 个密钥\n"
@@ -124,7 +151,10 @@ async def handle_admin_or_help(
     cmd_text: str,
     user_id: int,
     group_id: Optional[int],
-    msg_type: str
+    msg_type: str,
+    event_images: Optional[List[str]] = None,
+    pending_image_files: Optional[List[str]] = None,
+    reply_ids: Optional[List[str]] = None,
 ) -> bool:
     """
     检查并处理指令。
@@ -196,7 +226,107 @@ async def handle_admin_or_help(
                 await send_reply(f"语音生成失败: {err}喵")
             return True
 
-    # 3. 斜杠指令与黑名单管理
+    # 4. 0-Token 快捷 AI 生图 / 改图 (/画图 /改图 /生图 /paint) 与额度查询 (/画图额度)
+    cmd_head = cmd.split(maxsplit=1)[0].lower() if cmd else ""
+    if cmd_head in ("/画图额度", "/生图额度", "/paint_quota"):
+        if not IMAGE_GEN_ENABLED:
+            await send_reply("AI 生图功能当前处于维护关闭状态喵~")
+            return True
+        sub_arg = cmd.split(maxsplit=1)[1].strip().lower() if len(cmd.split(maxsplit=1)) > 1 else ""
+        if sub_arg in ("reset", "重置"):
+            if not is_admin:
+                await send_reply("只有管理员主人才能重置今日生图额度喵~")
+                return True
+            image_limiter.reset_today()
+            await send_reply("✅ 已重置今日生图与重修配额喵！\n" + image_limiter.format_status_text(is_admin_viewer=True))
+            return True
+        await send_reply("🎨 " + image_limiter.format_status_text(is_admin_viewer=is_admin))
+        return True
+
+    if cmd_head in ("/画图", "/生图", "/改图", "/paint"):
+        if not IMAGE_GEN_ENABLED:
+            await send_reply("AI 生图功能当前处于维护关闭状态喵~ 如需架构图/流程图可以直接让我用矢量图帮你画！")
+            return True
+        raw_arg = cmd.split(maxsplit=1)[1].strip() if len(cmd.split(maxsplit=1)) > 1 else ""
+        ratio_val = "auto"
+        m_ratio = re.search(r"(?:^|\s)(?:--ratio|-r)\s+(auto|\d+:\d+)(?:\s|$)", raw_arg, flags=re.I)
+        if m_ratio:
+            ratio_val = m_ratio.group(1).lower()
+            raw_arg = (raw_arg[:m_ratio.start()] + " " + raw_arg[m_ratio.end():]).strip()
+
+        if not raw_arg:
+            await send_reply(
+                "请在指令后面写明画面描述喵~ 示例：\n"
+                "· /画图 一只在阳光窗台打盹的橘猫\n"
+                "· /画图 -r 16:9 赛博朋克雨夜东京街头\n"
+                "· （附图或引用图片后发送）/改图 把背景换成雪景"
+            )
+            return True
+
+        # 收集当前消息附图、待解析图片与引用消息中的图片（最多 3 张）
+        ref_imgs: List[str] = []
+        max_refs = max(1, int(IMAGE_GEN_MAX_REF_IMAGES))
+        for u in (event_images or []):
+            if isinstance(u, str) and u.strip() and u.strip() not in ref_imgs:
+                ref_imgs.append(u.strip())
+        if len(ref_imgs) < max_refs and pending_image_files:
+            for fv in pending_image_files[:max_refs - len(ref_imgs)]:
+                try:
+                    img_r = await call_api(ws, "get_image", {"file": fv}, timeout=3.0)
+                    if img_r and isinstance(img_r.get("data"), dict) and img_r["data"].get("url"):
+                        du = html.unescape(str(img_r["data"]["url"])).strip()
+                        if du.startswith("http") and du not in ref_imgs:
+                            ref_imgs.append(du)
+                except Exception:
+                    pass
+        if len(ref_imgs) < max_refs and reply_ids:
+            for rid in reply_ids[:2]:
+                _, r_imgs = await get_msg_content(ws, rid)
+                for ru in r_imgs:
+                    if ru not in ref_imgs:
+                        ref_imgs.append(ru)
+                    if len(ref_imgs) >= max_refs:
+                        break
+        ref_imgs = ref_imgs[:max_refs]
+
+        if cmd_head == "/改图" and not ref_imgs:
+            await send_reply("使用 /改图 需要附带图片或引用一条带图片的消息喵~")
+            return True
+
+        ack_txt = (
+            f"🎨 收到喵！正在结合 {len(ref_imgs)} 张参考图直接绘制 2K 高清图..."
+            if ref_imgs
+            else "🎨 收到喵！正在直接为你绘制 2K 高清图..."
+        )
+        await send_reply(ack_txt)
+
+        b64_img, gen_info, err_msg = await generate_image_minimax(
+            prompt=raw_arg,
+            reference_images=ref_imgs,
+            aspect_ratio=ratio_val,
+            user_id=str(user_id),
+            is_revision=False,
+        )
+        if not b64_img:
+            await send_reply(f"喵呜~ 这次没画出来：{err_msg}")
+            return True
+
+        quota_note = gen_info.get("quota_text", "")
+        out_action = "send_group_msg" if msg_type == "group" else "send_private_msg"
+        out_params = {
+            ("group_id" if msg_type == "group" else "user_id"): (group_id if msg_type == "group" else user_id),
+            "message": [
+                {"type": "text", "data": {"text": f"给主人画好啦喵~ 🐾（{quota_note}）"}},
+                {"type": "image", "data": {"file": f"base64://{b64_img}"}},
+            ],
+        }
+        send_resp = await call_api(ws, out_action, out_params, timeout=30.0)
+        if send_resp and send_resp.get("status") != "ok":
+            err_detail = send_resp.get("wording") or send_resp.get("message") or f"retcode={send_resp.get('retcode')}"
+            await send_reply(f"图片已生成但下发失败了喵：{err_detail}")
+        return True
+
+    # 5. 斜杠指令与黑名单管理
     if cmd.startswith("/"):
         parts = cmd.split()
         op = parts[0].lower()

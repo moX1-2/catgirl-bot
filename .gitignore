@@ -10,4 +10,5 @@ __pycache__/
 catgirl/blacklist.json
 catgirl/workspace_allowlist.json
 catgirl/ambient_config.json
+catgirl/image_quota.json
 catgirl_models/

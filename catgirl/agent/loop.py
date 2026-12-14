@@ -17,10 +17,11 @@ from ..config import (
     MAX_IMAGES_PER_TURN,
     MAX_HISTORY_TURNS,
     IMAGE_GEN_ENABLED,
+    IMAGE_GEN_MAX_REF_IMAGES,
     BILIBILI_VIDEO_ENABLED,
     AGENT_MAX_TOOL_ROUNDS,
 )
-from ..limiter import workspace_auth
+from ..limiter import workspace_auth, image_limiter
 from ..prompts import build_system_prompt
 from ..clock import get_utc8_wall_clock
 from .client import get_llm_client
@@ -42,7 +43,7 @@ from ..tools.definitions import (
 from ..tools.tavily import perform_tavily_search
 from ..tools.svg import render_svg_to_png_base64
 from ..tools.tts import generate_speech
-from ..tools.paint import generate_picture_gemini
+from ..tools.paint import generate_image_minimax, make_review_thumbnail_b64
 from ..tools.fetch import fetch_web_page_content
 from ..tools.music import search_and_download_music, search_candidates_tool
 from ..tools.video import analyze_bilibili_video
@@ -129,7 +130,8 @@ async def ask_llm(
 
     if valid_images:
         content_parts = [{"type": "text", "text": prompt_text}]
-        for img_entry in valid_images:
+        for img_idx, img_entry in enumerate(valid_images, 1):
+            content_parts.append({"type": "text", "text": f"[输入图 {img_idx}]"})
             content_parts.append({"type": "image_url", "image_url": {"url": img_entry}})
         messages_to_send.append({"role": "user", "content": content_parts})
     else:
@@ -167,7 +169,8 @@ async def ask_llm(
 
         generated_svg_b64 = None
         generated_voice_b64 = None
-        active_candidate_images = []
+        turn_gen_count = 0
+        turn_revise_count = 0
         reply = ""
 
         max_rounds = max(1, AGENT_MAX_TOOL_ROUNDS)
@@ -268,60 +271,119 @@ async def ask_llm(
                             "content": "AI 生图引擎当前下线维护中，此工具不可用。请改用 draw_svg 绘制矢量示意图，或告知用户暂时只能出矢量图。"
                         })
                         continue
-                    p_prompt = args.get("prompt", "")
-                    p_ref = args.get("reference_image_url")
-                    print(f"[*] 执行 AI 绘画大模型 (gemini-3.1-flash-image 并发双候选) (轮次 {step+1})")
-                    
-                    # 1. 结构化传参或字符串回退
-                    call_param = args if (isinstance(args, dict) and len(args) > 1) else (p_prompt or str(args))
-                    valid_candidates, err_msg = await generate_picture_gemini(call_param, reference_image_url=p_ref)
-                    
-                    if valid_candidates:
-                        active_candidate_images = valid_candidates
-                        # 确保默认保底为合法的纯 Base64 字符串 (防止类型泄露为 list)
-                        generated_svg_b64 = valid_candidates[0]
-                        
-                        # 2. 【工作区有机联动】：将生成的候选画作沉淀入沙箱工作区，供脚本读取或图像分析
-                        try:
-                            ws_dir = workspace_manager.get_workspace_path(session_key, create=True)
-                            for i_cand, c_b64 in enumerate(valid_candidates, 1):
-                                cand_path = os.path.join(ws_dir, f"candidate_{i_cand}.jpg")
+
+                    args_dict = args if isinstance(args, dict) else {"prompt": str(tc.function.arguments)}
+                    # 若本轮已经正常生过 1 张图，后续再次调用自动判定为重修（强制受 1次/轮 与 5次/天 上限管控）
+                    is_rev = bool(args_dict.get("is_revision")) or (turn_gen_count >= 1)
+                    if is_rev and turn_revise_count >= 1:
+                        print("[-] 本轮已达重修次数上限 (1次/轮)，拦截多余调用")
+                        messages_to_send.append({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": "本轮已使用过 1 次重修机会（每轮最多重修 1 次），请直接基于当前已生成的图片向用户回复，不要再调用 generate_image。"
+                        })
+                        continue
+
+                    ref_images: List[str] = []
+                    edit_last = bool(args_dict.get("edit_last_generated"))
+                    if is_rev and edit_last and generated_svg_b64:
+                        ref_images.append(f"data:image/jpeg;base64,{generated_svg_b64}")
+
+                    raw_indices = args_dict.get("reference_image_indices") or []
+                    if isinstance(raw_indices, list) and valid_images:
+                        for idx_val in raw_indices:
+                            try:
+                                idx_int = int(idx_val)
+                            except Exception:
+                                continue
+                            if 1 <= idx_int <= len(valid_images):
+                                img_u = valid_images[idx_int - 1]
+                                if img_u not in ref_images:
+                                    ref_images.append(img_u)
+
+                    raw_urls = args_dict.get("reference_image_urls") or []
+                    if isinstance(raw_urls, list):
+                        for u in raw_urls:
+                            if isinstance(u, str) and u.strip() and u.strip() not in ref_images:
+                                ref_images.append(u.strip())
+
+                    legacy_ref = args_dict.get("reference_image_url")
+                    if isinstance(legacy_ref, str) and legacy_ref.strip() and legacy_ref.strip() not in ref_images:
+                        ref_images.append(legacy_ref.strip())
+
+                    ref_images = ref_images[:max(1, int(IMAGE_GEN_MAX_REF_IMAGES))]
+                    ar_val = str(args_dict.get("aspect_ratio") or "auto").strip()
+                    prompt_arg = args_dict.get("prompt") or args_dict
+
+                    print(f"[*] 执行 AI 绘画引擎 (轮次 {step+1}, revise={is_rev}, refs={len(ref_images)}, ratio={ar_val})")
+                    b64_img, gen_info, err_msg = await generate_image_minimax(
+                        prompt=prompt_arg,
+                        reference_images=ref_images,
+                        aspect_ratio=ar_val,
+                        user_id=str(user_id) if user_id else None,
+                        is_revision=is_rev,
+                    )
+
+                    if b64_img:
+                        generated_svg_b64 = b64_img
+                        if is_rev:
+                            turn_revise_count += 1
+                        else:
+                            turn_gen_count += 1
+
+                        # 仅对拥有工作区权限的用户落盘归档，避免普通用户写入临时目录
+                        if can_use_workspace:
+                            try:
+                                ws_dir = workspace_manager.get_workspace_path(session_key, create=True)
+                                fname = "generated_revised.jpg" if is_rev else "generated_1.jpg"
+                                cand_path = os.path.join(ws_dir, fname)
                                 import base64 as b64_mod
                                 with open(cand_path, "wb") as f_cand:
-                                    f_cand.write(b64_mod.b64decode(c_b64))
-                            print(f"[+] 候选画作已有机归档至沙箱工作区: {ws_dir}")
-                        except Exception as e_ws:
-                            print(f"[-] 候选画作写入工作区异常: {e_ws}")
+                                    f_cand.write(b64_mod.b64decode(b64_img))
+                            except Exception as e_ws:
+                                print(f"[-] 生成画作写入工作区异常: {e_ws}")
+
+                        size_str = gen_info.get("size") or gen_info.get("area", "2K")
+                        quota_str = gen_info.get("quota_text", "")
+                        revised_p = gen_info.get("revised_prompt", "")
+                        tool_summary = f"已生成 {size_str} 高清图像（{quota_str}）。"
+                        if revised_p:
+                            tool_summary += f"\n画面解析摘要: {revised_p[:240]}"
 
                         messages_to_send.append({
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "content": f"AI 绘画已成功并发生成 {len(valid_candidates)} 张不同视角的候选图，并已归档至沙箱工作区 (candidate_1.jpg, candidate_2.jpg)！"
+                            "content": tool_summary
                         })
-                        
-                        # 3. 视觉回显双候选自检比选
-                        reflection_parts = [
-                            {
-                                "type": "text",
-                                "text": (
-                                    f"【视觉回显自检与多候选比选把关】本次为你并发生成了 {len(valid_candidates)} 张不同视角的候选图喵！\n"
-                                    "请用你的眼睛仔细审阅对比（重点检查：是否有三只手、多余手臂/手指、五官融化等肢体畸形，以及是否严格还原了名场面设定）：\n"
-                                    "- 如果【候选图1】肢体解剖更正常、人物特征与情感氛围更符合剧情，在回复正文中明确标注 [SELECT_1]；\n"
-                                    "- 如果【候选图2】肢体解剖更正常、人物特征与情感氛围更符合剧情，在回复正文中明确标注 [SELECT_2]；\n"
-                                    "请比选出最完美的一张，并在图解赏析中客观指出亮点与小瑕疵喵。"
-                                )
-                            }
-                        ]
-                        for idx_c, c_b64 in enumerate(valid_candidates, 1):
-                            reflection_parts.append({"type": "text", "text": f"--- 候选图 {idx_c} ---"})
-                            reflection_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{c_b64}"}})
-                        messages_to_send.append({"role": "user", "content": reflection_parts})
+
+                        thumb_b64 = await make_review_thumbnail_b64(b64_img, max_side=1024)
+                        can_still_revise = (turn_revise_count == 0) and image_limiter.can_revise(str(user_id) if user_id else None)
+                        if can_still_revise:
+                            review_hint = (
+                                "【视觉回显自检】这是你刚才画出来的预览图喵（最终发送给群友的会是 2K 高清原图）。\n"
+                                "请审视画面是否符合要求：\n"
+                                "- 若整体自然贴题，请直接输出轻松自然的文字回复（勿再调用 generate_image，珍惜每日额度）；\n"
+                                "- 仅当存在明显肢体畸形、严重错字或大幅偏离要求时，允许重修 1 次（调用 generate_image 并设 is_revision=true；局部修补设 edit_last_generated=true，彻底重绘构图设 false）。"
+                            )
+                        else:
+                            review_hint = (
+                                "【视觉回显确认（最终稿）】这是本轮的最终定稿预览图（最终会下发 2K 高清原图；本轮或今日重修次数已用完，严禁再次调用 generate_image），请直接结合画面内容向用户回复喵~"
+                            )
+
+                        messages_to_send.append({
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": review_hint},
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{thumb_b64}"}}
+                            ]
+                        })
                     else:
                         print(f"[-] AI 绘图未能生成: {err_msg}")
+                        keep_note = "（放心，上一版成功生成的图片依然会正常发送给用户喵。）" if generated_svg_b64 else ""
                         messages_to_send.append({
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "content": f"AI 绘画未能生成: {err_msg}。请向用户说明情况，或者自主转用 draw_svg 绘制矢量图说明。"
+                            "content": f"AI 绘画未能生成: {err_msg}{keep_note} 请向用户坦诚说明情况，或视情况改用 draw_svg 绘制矢量示意图。"
                         })
                 elif fn_name in ("workspace_run", "workspace_write", "workspace_read", "workspace_list"):
                     if not can_use_workspace:
@@ -410,18 +472,6 @@ async def ask_llm(
                 temperature=0.85,
             )
             reply = (final_resp.choices[0].message.content or "").strip()
-
-        # 审美自检验收与多候选比选 (永远不吞图，确保用户总能收到最佳画面产物)
-        if "[SELECT_2]" in reply and len(active_candidate_images) >= 2:
-            print("[+] 模型自检选中【候选图 2】出站！")
-            generated_svg_b64 = active_candidate_images[1]
-        elif "[SELECT_1]" in reply and len(active_candidate_images) >= 1:
-            print("[+] 模型自检选中【候选图 1】出站！")
-            generated_svg_b64 = active_candidate_images[0]
-        elif active_candidate_images:
-            # 即使模型觉得存在瑕疵，也始终放行两张中更优的一张出站，坚决杜绝“把图吞掉只发文字”的恶性体验！
-            print("[*] 模型自检完成，放行最佳候选画面出站 (杜绝吞图)！")
-            generated_svg_b64 = active_candidate_images[0]
 
         reply = re.sub(r"\[SELECT_[12]\]|\[REJECT_ALL\]|\[REJECT_IMAGE\]|\[ACCEPT_IMAGE\]", "", reply, flags=re.I).strip()
 

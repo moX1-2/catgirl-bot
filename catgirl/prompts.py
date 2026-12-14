@@ -53,9 +53,9 @@ __VIDEO_RULES__
 """
 
 # AI 生图引擎在线时的绘图准则
-PROMPT_PAINT_RULES_ONLINE = """   - 绘制特定角色或实体时，先通过 tavily_search 获取官方设定与参考图直链，传给 generate_image 作为参考图精准对齐；
-   - 严格遵循用户的具体设定要求（如指定动作、场景、服饰），严禁擅自魔改核心要素；
-   - 视觉回显自检时，仔细核对两张候选画面的肢体与构图，选出最佳的一张出站。"""
+PROMPT_PAINT_RULES_ONLINE = """   - 工具分工：架构图、流程图、表格/数据卡片等理性示意图优先用免费的 draw_svg；插画、头像、写真、风格转换、局部改图才调用 generate_image（全服每天有生图额度限制，勿无故滥用）；
+   - 参考图与改图：当用户附带或引用了图片（消息中标有 [输入图 1]、[输入图 2] 等）且想改图、换背景、提取角色外观重绘或融图时，务必通过 reference_image_indices 指定用到的图（最多 3 张），并在 prompt 中用「图1」「图2」清楚说明「要改什么/保留什么」；若绘制特定冷门角色且用户没给图，可先用 tavily_search 找参考图直链传给 reference_image_urls；
+   - 视觉回显与重修纪律：生图后会回传预览图给你自检。只要整体自然贴题就直接回复用户，不要吹毛求疵浪费每日重修额度；仅当出现明显肢体畸形、严重错字或大幅偏离要求时，才允许调用一次 generate_image(is_revision=true) 重修（局部微调设 edit_last_generated=true，彻底重写构图设 false）。"""
 
 # AI 生图引擎下架时的绘图准则 (只保留 SVG 矢量绘图)
 PROMPT_PAINT_RULES_OFFLINE = """   - AI 生图引擎当前处于下线维护状态，generate_image 工具已停用，严禁提及或尝试调用它；

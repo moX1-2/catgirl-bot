@@ -216,7 +216,16 @@ async def process_message_event(ws, event: Dict[str, Any]):
     group_id = event.get("group_id")
 
     # ---------- 指令系统拦截 (0 Token 毫秒级直接响应) ----------
-    intercepted = await handle_admin_or_help(ws, user_text, user_id, group_id, msg_type)
+    intercepted = await handle_admin_or_help(
+        ws,
+        typed_text or user_text,
+        user_id,
+        group_id,
+        msg_type,
+        event_images=image_urls,
+        pending_image_files=pending_image_files,
+        reply_ids=reply_ids,
+    )
     if intercepted:
         if msg_type == "group" and group_id:
             record_group_bot_activity(group_id, awaiting_human=True)
