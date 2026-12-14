@@ -22,6 +22,9 @@ from ..config import (
     BASE_URL,
     MODEL_NAME,
     LLM_TIMEOUT,
+    LLM_STREAM,
+    LLM_STREAM_IDLE_TIMEOUT,
+    LLM_STREAM_MAX_TOTAL_TIMEOUT,
     LLM_MAX_RETRIES,
     LLM_REASONING_EFFORT,
     LLM_PROTOCOL,
@@ -553,15 +556,153 @@ def _normalize_messages_for_openai(messages: List[Any]) -> List[Dict[str, Any]]:
 
 
 class OpenAICompletionsAdapter:
-    """OpenAI 兼容协议适配器，统一切换与 fallback 的调用接口。"""
+    """OpenAI 兼容协议适配器，统一切换与 fallback 的调用接口；默认启用流式聚合避免长生成误超时。"""
 
     def __init__(self, api_key: str, base_url: str, timeout: float):
+        self.timeout = float(timeout)
         self.client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
             timeout=timeout,
             max_retries=LLM_MAX_RETRIES,
             default_headers=build_openai_headers(api_key),
+        )
+
+    async def _consume_stream(
+        self,
+        stream: Any,
+        first_chunk_timeout: float,
+        idle_timeout: float,
+        max_total_timeout: float,
+    ) -> UnifiedResponse:
+        """
+        逐块消费 SSE 流并聚合为 UnifiedResponse：
+        只要上游持续吐出任意 chunk（文本/思考/tool_calls），就重置静默计时器不算超时；
+        仅在长时间无任何 chunk 或超出总时长硬上限时抛出 asyncio.TimeoutError。
+        """
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        content_parts: List[str] = []
+        thought_parts: List[str] = []
+        tool_acc: Dict[int, Dict[str, Any]] = {}
+        got_any_chunk = False
+
+        aiter = stream.__aiter__()
+        try:
+            while True:
+                elapsed = loop.time() - started
+                remaining_total = max_total_timeout - elapsed
+                if remaining_total <= 0:
+                    raise asyncio.TimeoutError(
+                        f"流式生成超过总时长上限 ({max_total_timeout:.0f}s)"
+                    )
+                step_timeout = min(
+                    idle_timeout if got_any_chunk else first_chunk_timeout,
+                    remaining_total,
+                )
+                try:
+                    chunk = await asyncio.wait_for(aiter.__anext__(), timeout=step_timeout)
+                except StopAsyncIteration:
+                    break
+
+                got_any_chunk = True
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+
+                c_piece = getattr(delta, "content", None)
+                if isinstance(c_piece, str) and c_piece:
+                    content_parts.append(c_piece)
+
+                r_piece = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                if isinstance(r_piece, str) and r_piece:
+                    thought_parts.append(r_piece)
+
+                delta_tcs = getattr(delta, "tool_calls", None) or []
+                for tc in delta_tcs:
+                    idx = getattr(tc, "index", None)
+                    if idx is None:
+                        idx = len(tool_acc)
+                    entry = tool_acc.setdefault(idx, {"id": "", "name": "", "args": [], "sig": None})
+                    tc_id = getattr(tc, "id", None)
+                    if tc_id:
+                        entry["id"] = str(tc_id)
+                    tc_sig = getattr(tc, "thought_signature", None)
+                    if tc_sig:
+                        entry["sig"] = tc_sig
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        fn_name = getattr(fn, "name", None)
+                        if fn_name:
+                            entry["name"] += str(fn_name)
+                        fn_args = getattr(fn, "arguments", None)
+                        if fn_args:
+                            entry["args"].append(str(fn_args))
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+
+        tool_calls: Optional[List[UnifiedToolCall]] = None
+        if tool_acc:
+            tool_calls = []
+            for idx in sorted(tool_acc.keys()):
+                entry = tool_acc[idx]
+                call_id = entry["id"] or f"call_stream_{idx}"
+                args_str = "".join(entry["args"]) or "{}"
+                tool_calls.append(
+                    UnifiedToolCall(
+                        call_id=call_id,
+                        name=entry["name"],
+                        arguments=args_str,
+                        thought_signature=entry["sig"],
+                    )
+                )
+
+        return UnifiedResponse(
+            UnifiedMessage(
+                content="".join(content_parts),
+                tool_calls=tool_calls,
+                thought="".join(thought_parts) or None,
+            )
+        )
+
+    async def _invoke_once(self, model: str, normalized_msgs: List[Dict[str, Any]], call_kwargs: Dict[str, Any]) -> Any:
+        use_stream = call_kwargs.pop("stream", LLM_STREAM)
+        if not use_stream:
+            return await self.client.chat.completions.create(
+                model=model,
+                messages=normalized_msgs,
+                **call_kwargs
+            )
+
+        caller_timeout = call_kwargs.get("timeout")
+        first_timeout = max(
+            float(LLM_STREAM_IDLE_TIMEOUT),
+            float(caller_timeout) if caller_timeout else self.timeout,
+        )
+        idle_timeout = max(15.0, float(LLM_STREAM_IDLE_TIMEOUT))
+        max_total = max(first_timeout, float(LLM_STREAM_MAX_TOTAL_TIMEOUT))
+
+        stream = await self.client.chat.completions.create(
+            model=model,
+            messages=normalized_msgs,
+            stream=True,
+            **call_kwargs
+        )
+        return await self._consume_stream(
+            stream,
+            first_chunk_timeout=first_timeout,
+            idle_timeout=idle_timeout,
+            max_total_timeout=max_total,
         )
 
     async def create(
@@ -587,11 +728,7 @@ class OpenAICompletionsAdapter:
 
         normalized_msgs = _normalize_messages_for_openai(messages)
         try:
-            return await self.client.chat.completions.create(
-                model=model,
-                messages=normalized_msgs,
-                **call_kwargs
-            )
+            return await self._invoke_once(model, normalized_msgs, dict(call_kwargs))
         except Exception as exc:
             status_code = getattr(exc, "status_code", None)
             if applied_effort and status_code == 400 and "reasoning_effort" in str(exc).lower():
@@ -600,11 +737,7 @@ class OpenAICompletionsAdapter:
                     call_kwargs["extra_body"] = extra_body
                 else:
                     call_kwargs.pop("extra_body", None)
-                return await self.client.chat.completions.create(
-                    model=model,
-                    messages=normalized_msgs,
-                    **call_kwargs
-                )
+                return await self._invoke_once(model, normalized_msgs, dict(call_kwargs))
             raise
 
 
