@@ -458,6 +458,10 @@ async def ask_llm(
                             "content": f"SVG 渲染未成功: {err_msg}。请调整 SVG 代码或直接向用户说明。"
                         })
 
+            if step >= max_rounds - 1:
+                print(f"[*] 已完成第 {max_rounds}/{max_rounds} 轮工具调用，直接进入最终总结收口...")
+                break
+
             next_resp = await client.chat.completions.create(
                 model=MODEL_NAME,
                 messages=messages_to_send,
@@ -470,16 +474,60 @@ async def ask_llm(
         else:
             reply = (current_msg.content or "").strip()
 
-        # 若达到上限仍未产生文本，强制无工具总结
+        # 若达到上限仍未产生文本，遵循协议保留 tools + tool_choice="none" 并追加收口指令强制总结，附加硬超时防卡死
         if not reply:
             print("[*] 工具调用已达上限，正在强制进行总结回复生成...")
-            final_resp = await client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=messages_to_send,
-                max_tokens=LLM_MAX_TOKENS,
-                temperature=0.85,
-            )
-            reply = (final_resp.choices[0].message.content or "").strip()
+            summary_messages = list(messages_to_send)
+            summary_messages.append({
+                "role": "user",
+                "content": "工具调用已达本轮上限，资料已足够。请直接基于以上查到的内容，用自然清晰的中文给出最终完整回答，不要再尝试调用工具。",
+            })
+            try:
+                final_resp = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=MODEL_NAME,
+                        messages=summary_messages,
+                        tools=active_tools,
+                        tool_choice="none",
+                        max_tokens=LLM_MAX_TOKENS,
+                        temperature=0.85,
+                        reasoning_effort="low",
+                    ),
+                    timeout=75.0,
+                )
+                reply = (final_resp.choices[0].message.content or "").strip()
+            except Exception as e_sum:
+                print(f"[-] 强制总结 (tool_choice=none) 异常，降级为纯文本压缩总结: {type(e_sum).__name__}: {e_sum}")
+                tool_notes = []
+                for m in messages_to_send:
+                    role = m.role if hasattr(m, "role") else (m.get("role") if isinstance(m, dict) else "")
+                    if role == "tool":
+                        c = m.content if hasattr(m, "content") else m.get("content", "")
+                        if isinstance(c, str) and c.strip():
+                            tool_notes.append(c.strip()[:1200])
+                digest = "\n\n---\n\n".join(tool_notes[-8:])
+                fallback_msgs = [
+                    {"role": "system", "content": system_content},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{prompt_text}\n\n"
+                            f"【已检索到的资料摘要】\n{digest}\n\n"
+                            "请直接基于以上资料用自然清晰的中文给出最终回答，不要提及工具调用。"
+                        ),
+                    },
+                ]
+                final_resp = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=MODEL_NAME,
+                        messages=fallback_msgs,
+                        max_tokens=LLM_MAX_TOKENS,
+                        temperature=0.85,
+                        reasoning_effort="low",
+                    ),
+                    timeout=60.0,
+                )
+                reply = (final_resp.choices[0].message.content or "").strip()
 
         reply = re.sub(r"\[SELECT_[12]\]|\[REJECT_ALL\]|\[REJECT_IMAGE\]|\[ACCEPT_IMAGE\]", "", reply, flags=re.I).strip()
 
