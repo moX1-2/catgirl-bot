@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import os
 import re
 import html
 import random
@@ -31,11 +32,13 @@ from ..onebot.parser import (
     decode_qq_face,
     clean_markdown_for_qq,
     get_msg_content,
-    get_forward_content
+    get_forward_content,
+    resolve_and_transcribe_record,
 )
 from ..onebot.context import (
     record_recent_group_message,
-    fetch_recent_group_context
+    fetch_recent_group_context,
+    find_recent_group_record,
 )
 from ..agent.loop import ask_llm
 from ..agent.ambient import record_group_bot_activity, record_group_human_activity
@@ -132,6 +135,7 @@ async def process_message_event(ws, event: Dict[str, Any]):
     forward_ids = []
     reply_ids = []
     pending_image_files = []   # 需要经 get_image 换成直链的 file 字段
+    pending_records = []       # 当前消息中的语音分段 (file, url)
 
     if isinstance(message_segments, list):
         for seg in message_segments:
@@ -163,6 +167,11 @@ async def process_message_event(ws, event: Dict[str, Any]):
                         if clean_u not in image_urls: image_urls.append(clean_u)
                     else:
                         pending_image_files.append(file_v)
+            elif seg_type == "record":
+                rec_f = str(seg_data.get("file") or "").strip()
+                rec_u = str(seg_data.get("url") or "").strip()
+                if (rec_f or rec_u) and (rec_f, rec_u) not in pending_records:
+                    pending_records.append((rec_f, rec_u))
             elif seg_type == "forward":
                 fid = seg_data.get("id")
                 if fid: forward_ids.append(fid)
@@ -181,6 +190,14 @@ async def process_message_event(ws, event: Dict[str, Any]):
             f_val = m.group(1).strip()
             if not f_val.startswith("http") and not any(f_val in u for u in image_urls):
                 pending_image_files.append(f_val)
+        for m in re.finditer(r"\[CQ:record,[^\]]+\]", raw_text):
+            cq_seg = m.group(0)
+            f_m = re.search(r"file=([^,\]]+)", cq_seg)
+            u_m = re.search(r"url=([^,\]]+)", cq_seg)
+            rec_f = html.unescape(f_m.group(1)).strip() if f_m else ""
+            rec_u = html.unescape(u_m.group(1)).strip() if u_m else ""
+            if (rec_f or rec_u) and (rec_f, rec_u) not in pending_records:
+                pending_records.append((rec_f, rec_u))
         for m in re.finditer(r"\[CQ:forward,id=([^,\]]+)\]", raw_text):
             forward_ids.append(m.group(1))
         for m in re.finditer(r"\[CQ:reply,id=([^,\]]+)\]", raw_text):
@@ -252,6 +269,35 @@ async def process_message_event(ws, event: Dict[str, Any]):
         if r_txt: extra_context_lines.append(f"【引用的消息】: {r_txt}")
         for u in r_imgs:
             if u not in image_urls: image_urls.append(u)
+
+    # 仅在确认唤醒后才转写当前消息携带的语音 (防止未触发的大群刷屏语音消耗算力)
+    direct_voice_transcribed = False
+    for rec_f, rec_u in pending_records[:3]:
+        rec_txt = await resolve_and_transcribe_record(
+            ws, rec_f, rec_u, message_id=event.get("message_id")
+        )
+        if rec_txt:
+            direct_voice_transcribed = True
+            extra_context_lines.append(f"【语音消息（已转文字）】: {rec_txt}")
+        else:
+            extra_context_lines.append("【语音消息】: （发送了语音，但未能识别出清晰文字）")
+
+    # 群聊场景下若群友明确要求听一下刚才的语音且未直接引用/附带语音，则自动回溯最近一条语音转写
+    if (
+        msg_type == "group"
+        and group_id
+        and not direct_voice_transcribed
+        and not reply_ids
+        and re.search(r"(语音|听听|听一下|听一听|说的啥|说了啥|讲的啥|讲了啥|转文字|帮我听)", typed_text or "")
+    ):
+        recent_rec = await find_recent_group_record(ws, group_id, current_msg_id=event.get("message_id"))
+        if recent_rec:
+            rec_sender, rec_f, rec_u, rec_mid = recent_rec
+            rec_txt = await resolve_and_transcribe_record(ws, rec_f, rec_u, message_id=rec_mid)
+            if rec_txt:
+                extra_context_lines.append(f"【群聊最近一条语音消息（已转文字）】: {rec_sender}: {rec_txt}")
+            else:
+                extra_context_lines.append(f"【群聊最近一条语音消息】: {rec_sender} 发了语音，但未能识别出文字")
 
     full_user_msg = "\n".join(extra_context_lines + ([user_text] if user_text else []))
     if not full_user_msg and not image_urls:
@@ -380,7 +426,6 @@ async def process_message_event(ws, event: Dict[str, Any]):
 
     if gen_voice:
         # 兼容本地音频文件路径(如点歌MP3)与纯 Base64 编码(如海螺TTS)
-        import os
         if isinstance(gen_voice, str) and (gen_voice.startswith("/") or os.path.exists(gen_voice)):
             audio_file_uri = gen_voice
             print(f"[+] 正在向 QQ 下发点歌原声音频语音气泡: {audio_file_uri}")
@@ -388,15 +433,27 @@ async def process_message_event(ws, event: Dict[str, Any]):
             audio_file_uri = f"base64://{gen_voice}"
             print(f"[+] 正在向 QQ 下发海螺 AI 原声语音气泡 (大小: {len(gen_voice)})")
 
-        voice_payload = {
-            "action": "send_group_msg" if msg_type == "group" else "send_private_msg",
-            "params": {
-                ("group_id" if msg_type == "group" else "user_id"): (group_id if msg_type == "group" else user_id),
-                "message": [{"type": "record", "data": {"file": audio_file_uri}}]
-            }
+        voice_action = "send_group_msg" if msg_type == "group" else "send_private_msg"
+        voice_params = {
+            ("group_id" if msg_type == "group" else "user_id"): (group_id if msg_type == "group" else user_id),
+            "message": [{"type": "record", "data": {"file": audio_file_uri}}]
         }
         await asyncio.sleep(0.3)
-        await ws_send(ws, voice_payload)
+        v_resp = await call_api(ws, voice_action, voice_params, timeout=30.0)
+        if v_resp and v_resp.get("status") == "ok":
+            print("[+] 语音/点歌气泡下发成功！")
+        elif v_resp is None:
+            print("[*] 语音/点歌气泡已提交协议端处理（等待回包超时，不重发避免刷屏）。")
+        else:
+            err_detail = v_resp.get("wording") or v_resp.get("message") or f"retcode={v_resp.get('retcode')}"
+            print(f"[-] 语音/点歌气泡下发失败: {err_detail}")
+            await ws_send(ws, {
+                "action": voice_action,
+                "params": {
+                    ("group_id" if msg_type == "group" else "user_id"): (group_id if msg_type == "group" else user_id),
+                    "message": [{"type": "text", "data": {"text": f"喵呜~ 刚才语音/点歌没发出去：{err_detail}"}}]
+                }
+            })
 
 async def process_notice_event(ws, event: Dict[str, Any]):
     """处理 OneBot notice 通知事件 (戳一戳/拍一拍)"""

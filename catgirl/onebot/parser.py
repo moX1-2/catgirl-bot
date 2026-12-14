@@ -4,9 +4,15 @@ OneBot 11 消息与富文本解析器
 支持 CQ 码提取、QQ 原生黄脸表情映射、引用回复消息与合并转发树递归提取
 """
 
+import os
 import re
 import html
-from typing import Tuple, List
+import time
+from pathlib import Path
+from typing import Tuple, List, Optional
+import httpx
+
+from ..config import ASR_ENABLED
 from .client import call_api
 
 QQ_FACE_MAP = {
@@ -129,7 +135,108 @@ def extract_text_from_segments(segments):
             lines.append(f"@{qq}")
         elif st == "image":
             lines.append("[图片]")
+        elif st == "record":
+            lines.append("[语音消息]")
     return " ".join(lines).strip()
+
+
+_record_dl_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_record_dl_client() -> httpx.AsyncClient:
+    global _record_dl_client
+    if _record_dl_client is None or _record_dl_client.is_closed:
+        _record_dl_client = httpx.AsyncClient(timeout=15.0, verify=False, follow_redirects=True)
+    return _record_dl_client
+
+
+async def resolve_and_transcribe_record(
+    ws,
+    file_val: str = "",
+    url_val: str = "",
+    message_id=None,
+) -> Optional[str]:
+    """
+    将 OneBot 语音消息 (record) 转换为文字：
+    1. 通过 get_record(out_format='wav') 获取本地解码路径或 HTTP 下载直链，交由本地/云端 ASR 转写；
+    2. 若以上失败且存在 message_id，降级调用 OneBot 扩展语音转文字接口 voice_msg_to_text。
+    """
+    if ASR_ENABLED:
+        from ..tools.asr import ASR_CACHE_DIR, transcribe_audio_text
+    else:
+        ASR_CACHE_DIR = Path("/tmp/catgirl_asr_cache")
+        transcribe_audio_text = None  # type: ignore[assignment]
+
+    temp_download: Optional[Path] = None
+    temp_get_record: Optional[Path] = None
+
+    try:
+        if ASR_ENABLED and (file_val or url_val):
+            local_path: Optional[str] = None
+            dl_url: str = html.unescape(url_val).strip() if (isinstance(url_val, str) and url_val.startswith("http")) else ""
+
+            if file_val:
+                try:
+                    rec_resp = await call_api(
+                        ws,
+                        "get_record",
+                        {"file": str(file_val), "out_format": "wav"},
+                        timeout=15.0,
+                    )
+                    if rec_resp and rec_resp.get("status") == "ok" and isinstance(rec_resp.get("data"), dict):
+                        d = rec_resp["data"]
+                        cand_file = str(d.get("file") or "").strip()
+                        if cand_file and os.path.isfile(cand_file):
+                            local_path = cand_file
+                            temp_get_record = Path(cand_file)
+                        elif isinstance(d.get("url"), str) and d["url"].startswith("http"):
+                            dl_url = html.unescape(d["url"]).strip()
+                except Exception as e:
+                    print(f"[-] get_record 调用异常: {e}")
+
+            if not local_path and dl_url:
+                try:
+                    ASR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                    temp_download = ASR_CACHE_DIR / f"qq_rec_{int(time.time() * 1000)}_{os.getpid()}.audio"
+                    resp = await _get_record_dl_client().get(dl_url)
+                    if resp.status_code == 200 and len(resp.content) > 256:
+                        temp_download.write_bytes(resp.content)
+                        local_path = str(temp_download)
+                except Exception as e:
+                    print(f"[-] 语音直链下载异常: {e}")
+
+            if local_path:
+                txt, err = await transcribe_audio_text(local_path, max_seconds=120)
+                if txt:
+                    return txt
+                if err:
+                    print(f"[-] QQ 语音 ASR 识别失败 ({err})，尝试兜底方案")
+
+        if message_id is not None and str(message_id).strip():
+            try:
+                v2t_resp = await call_api(
+                    ws,
+                    "voice_msg_to_text",
+                    {"message_id": message_id},
+                    timeout=12.0,
+                )
+                if v2t_resp and v2t_resp.get("status") == "ok" and isinstance(v2t_resp.get("data"), dict):
+                    t = str(v2t_resp["data"].get("text") or "").strip()
+                    if t:
+                        return t
+            except Exception as e:
+                print(f"[-] voice_msg_to_text 兜底调用异常: {e}")
+
+        return None
+    finally:
+        if temp_download is not None:
+            temp_download.unlink(missing_ok=True)
+        # get_record 生成在 /tmp 下的临时解码 wav 仅清理确认属于 llbot 临时目录/扩展名为 .wav 的文件
+        if temp_get_record is not None and "tmp" in str(temp_get_record).lower():
+            try:
+                temp_get_record.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
@@ -146,6 +253,7 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
     messages = resp.get("data", {}).get("messages", [])
     lines = []
     forward_images = []
+    voice_quota = [3]
 
     async def parse_node_list(nodes, sub_depth):
         if sub_depth > max_depth:
@@ -158,6 +266,7 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
 
             node_imgs = []
             node_texts = []
+            node_records = []
 
             # 1. 结构化 message / content 数组解析
             if isinstance(msg_body, list):
@@ -183,6 +292,12 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
                                             node_imgs.append(direct_url)
                                 except Exception:
                                     pass
+
+                    elif st == "record":
+                        rec_file = str(sd.get("file") or "").strip()
+                        rec_url = str(sd.get("url") or "").strip()
+                        if rec_file or rec_url:
+                            node_records.append((rec_file, rec_url, m.get("message_id")))
 
                     elif st == "forward":
                         # 核心突破：递归解构嵌套合并转发/嵌套图包
@@ -215,6 +330,15 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
                     clean_u = html.unescape(match.group(1)).strip()
                     if clean_u not in node_imgs: node_imgs.append(clean_u)
 
+                for match in re.finditer(r"\[CQ:record,[^\]]+\]", m_raw):
+                    cq_seg = match.group(0)
+                    f_m = re.search(r"file=([^,\]]+)", cq_seg)
+                    u_m = re.search(r"url=([^,\]]+)", cq_seg)
+                    rec_f = html.unescape(f_m.group(1)).strip() if f_m else ""
+                    rec_u = html.unescape(u_m.group(1)).strip() if u_m else ""
+                    if (rec_f or rec_u) and (rec_f, rec_u, m.get("message_id")) not in node_records:
+                        node_records.append((rec_f, rec_u, m.get("message_id")))
+
                 for match in re.finditer(r"\[CQ:forward,id=([^,\]]+)\]", m_raw):
                     nested_fid = match.group(1).strip()
                     if nested_fid != str(forward_id):
@@ -223,6 +347,17 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
                             node_texts.append(sub_txt)
                         for u in sub_imgs:
                             if u not in node_imgs: node_imgs.append(u)
+
+            for rec_f, rec_u, rec_mid in node_records:
+                if voice_quota[0] > 0:
+                    voice_quota[0] -= 1
+                    rec_txt = await resolve_and_transcribe_record(ws, rec_f, rec_u, message_id=rec_mid)
+                    if rec_txt:
+                        node_texts.append(f"[语音转文字]: {rec_txt}")
+                    else:
+                        node_texts.append("[语音消息，未能识别出文字]")
+                else:
+                    node_texts.append("[语音消息]")
 
             for u in node_imgs:
                 if u not in forward_images:
@@ -252,6 +387,7 @@ async def get_msg_content(ws, msg_id):
     raw_str = data.get("raw_message", "")
     sub_imgs = []
     forward_texts = []
+    record_items = []
 
     sender_info = data.get("sender", {}) or {}
     orig_sender = sender_info.get("card") or sender_info.get("nickname") or ""
@@ -274,6 +410,11 @@ async def get_msg_content(ws, msg_id):
                                 sub_imgs.append(direct_u)
                     except Exception:
                         pass
+            elif st == "record":
+                rec_f = str(sd.get("file") or "").strip()
+                rec_u = str(sd.get("url") or "").strip()
+                if (rec_f or rec_u) and (rec_f, rec_u) not in record_items:
+                    record_items.append((rec_f, rec_u))
             elif st == "forward":
                 fid = sd.get("id")
                 sub_content = sd.get("content")
@@ -300,6 +441,14 @@ async def get_msg_content(ws, msg_id):
     if raw_str:
         for m in re.finditer(r"\[CQ:(?:image|mface|marketface)[^]]*url=([^,\]]+)", raw_str):
             sub_imgs.append(html.unescape(m.group(1)).strip())
+        for m in re.finditer(r"\[CQ:record,[^\]]+\]", raw_str):
+            cq_seg = m.group(0)
+            f_m = re.search(r"file=([^,\]]+)", cq_seg)
+            u_m = re.search(r"url=([^,\]]+)", cq_seg)
+            rec_f = html.unescape(f_m.group(1)).strip() if f_m else ""
+            rec_u = html.unescape(u_m.group(1)).strip() if u_m else ""
+            if (rec_f or rec_u) and (rec_f, rec_u) not in record_items:
+                record_items.append((rec_f, rec_u))
         for m in re.finditer(r"\[CQ:forward,id=([^,\]]+)\]", raw_str):
             fid = m.group(1).strip()
             f_txt, f_imgs = await get_forward_content(ws, fid)
@@ -308,11 +457,26 @@ async def get_msg_content(ws, msg_id):
             sub_imgs.extend(f_imgs)
 
     dedup_imgs = list(dict.fromkeys(sub_imgs))
+    voice_transcripts = []
+    for rec_f, rec_u in record_items[:2]:
+        rec_txt = await resolve_and_transcribe_record(ws, rec_f, rec_u, message_id=msg_id)
+        if rec_txt:
+            voice_transcripts.append(rec_txt)
+
     text = ""
     if isinstance(message_content, list):
         text = extract_text_from_segments(message_content)
     if not text and raw_str:
         text = re.sub(r"\[CQ:[^]]+\]", "", raw_str).strip()
+
+    if voice_transcripts:
+        v_note = "；".join(voice_transcripts)
+        if text == "[语音消息]" or not text:
+            text = f"[语音消息]（语音转文字：{v_note}）"
+        else:
+            text = f"{text}\n[语音转文字]: {v_note}"
+    elif record_items and not text:
+        text = "[语音消息，未能识别出文字]"
 
     combined_lines = []
     if orig_sender and text:

@@ -1,41 +1,61 @@
 # -*- coding: utf-8 -*-
 """
-B站视频多模态视觉深度解析模块
+B站视频多模态深度解析模块 (字幕/ASR 语音识别 + 切镜/弹幕高能高清关键帧 + 弹幕融合)
 支持双协议模式：
-- OpenAI 协议: 下载轻量视频流 (360P)，ffmpeg 均匀抽取关键帧 + 抓取高能弹幕与元信息，提交给多模态大模型分析。
+- OpenAI 协议:
+  1. 优先拉取 B站官方/AI 字幕 (WBI 接口，支持可选 BILIBILI_SESSDATA)；
+  2. 下载 360P 视频流 -> 无字幕时通过本地/云端 ASR 提取带时间轴的完整口播台词；
+  3. 结合 ffmpeg 场景切换检测 + 弹幕密度波峰抽取 640px 高清关键帧；
+  4. 将台词、高能弹幕与高清关键帧融合提交给多模态大模型做深度解析。
 - Google 原生协议: ffmpeg 1fps/360p 瘦身后直传原生视频流。
 解析完毕后自动清理所有本地临时视频切片与关键帧目录。
 """
 
+import asyncio
+import base64
+import hashlib
 import io
 import os
 import re
-import time
 import shutil
-import base64
-import asyncio
+import statistics
 import subprocess
+import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Optional, Tuple, Dict, Any, List
+from typing import Any, Dict, List, Optional, Tuple
+
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
+from ..agent.client import get_llm_client
+from ..agent.endpoint import build_google_endpoint
 from ..config import (
     API_KEY,
+    ASR_ENABLED,
+    ASR_MAX_VIDEO_SECONDS,
     BASE_URL,
-    MODEL_NAME,
-    LLM_PROTOCOL,
+    BILIBILI_SESSDATA,
     BILIBILI_VIDEO_MAX_FRAMES,
     BILIBILI_VIDEO_MODEL,
     BILIBILI_VIDEO_TIMEOUT,
+    LLM_PROTOCOL,
+    MODEL_NAME,
 )
-from ..agent.endpoint import build_google_endpoint
-from ..agent.client import get_llm_client
+from .asr import format_segments_for_prompt, transcribe_audio_segments
 from .image import fetch_image_as_base64
 
 CACHE_DIR = Path("/tmp/catgirl_video_cache")
 _video_lock = asyncio.Lock()
+
+_MIXIN_KEY_ENC_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+]
+_wbi_cache: Tuple[str, float] = ("", 0.0)
 
 
 def _ensure_cache_dir() -> Path:
@@ -46,6 +66,13 @@ def _ensure_cache_dir() -> Path:
 def _format_ts(seconds: float) -> str:
     sec = max(0, int(seconds))
     return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def _load_badge_font(size: int = 16) -> ImageFont.ImageFont:
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def extract_bvid_from_url(text: str) -> Optional[str]:
@@ -84,12 +111,15 @@ def extract_bvid_from_url(text: str) -> Optional[str]:
 
 
 def _get_bilibili_cookies_and_headers() -> Tuple[Dict[str, str], Dict[str, str]]:
-    """获取公开游客指纹 Cookie 与标准防盗链请求头"""
+    """获取公开游客指纹 Cookie (可选附加 SESSDATA) 与标准防盗链请求头"""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Referer": "https://www.bilibili.com",
     }
-    cookies = {}
+    cookies: Dict[str, str] = {}
+    if BILIBILI_SESSDATA:
+        cookies["SESSDATA"] = BILIBILI_SESSDATA
+
     spi_url = os.getenv("BILIBILI_SPI_URL", "https://api.bilibili.com/x/frontend/finger/spi")
     try:
         r = requests.get(spi_url, headers=headers, timeout=5).json()
@@ -105,14 +135,144 @@ def _get_bilibili_cookies_and_headers() -> Tuple[Dict[str, str], Dict[str, str]]
     return headers, cookies
 
 
-def _fetch_bilibili_danmaku(cid: Any, headers: Dict[str, str], max_items: int = 40) -> str:
-    """抓取并均匀采样视频弹幕，辅助识别梗点与剧情高能"""
+def _get_wbi_mixin_key(headers: Dict[str, str], cookies: Dict[str, str]) -> str:
+    global _wbi_cache
+    cached_key, cached_ts = _wbi_cache
+    if cached_key and (time.time() - cached_ts) < 3600:
+        return cached_key
+
+    try:
+        r = requests.get(
+            "https://api.bilibili.com/x/web-interface/nav",
+            headers=headers,
+            cookies=cookies,
+            timeout=6,
+        ).json()
+        wbi_img = r.get("data", {}).get("wbi_img", {})
+        img_url = wbi_img.get("img_url", "")
+        sub_url = wbi_img.get("sub_url", "")
+        if img_url and sub_url:
+            img_key = img_url.rsplit("/", 1)[-1].split(".", 1)[0]
+            sub_key = sub_url.rsplit("/", 1)[-1].split(".", 1)[0]
+            raw_key = img_key + sub_key
+            mixin = "".join(raw_key[i] for i in _MIXIN_KEY_ENC_TAB if i < len(raw_key))[:32]
+            if len(mixin) == 32:
+                _wbi_cache = (mixin, time.time())
+                return mixin
+    except Exception as e:
+        print(f"[-] 获取 B站 WBI 密钥失败(可忽略): {e}")
+    return ""
+
+
+def _sign_wbi_params(params: Dict[str, Any], mixin_key: str) -> Dict[str, Any]:
+    if not mixin_key:
+        return dict(params)
+    signed = dict(params)
+    signed["wts"] = round(time.time())
+    signed = {
+        k: "".join(ch for ch in str(v) if ch not in "!'()*")
+        for k, v in sorted(signed.items())
+    }
+    query = urllib.parse.urlencode(signed)
+    signed["w_rid"] = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
+    return signed
+
+
+def _fetch_bilibili_subtitles(
+    bvid: str,
+    cid: Any,
+    headers: Dict[str, str],
+    cookies: Dict[str, str],
+) -> Tuple[str, str]:
+    """
+    尝试拉取 B站官方/AI 字幕。
+    返回: (formatted_transcript, source_label)；无字幕时均为空字符串。
+    """
     if not cid:
-        return ""
+        return "", ""
+    try:
+        mixin_key = _get_wbi_mixin_key(headers, cookies)
+        params = _sign_wbi_params({"bvid": bvid, "cid": cid}, mixin_key)
+        r = requests.get(
+            "https://api.bilibili.com/x/player/wbi/v2",
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            timeout=8,
+        ).json()
+        if r.get("code") != 0:
+            return "", ""
+
+        subtitles = r.get("data", {}).get("subtitle", {}).get("subtitles", []) or []
+        if not subtitles:
+            return "", ""
+
+        # 优先级: 中文普通字幕 -> 中文简体 -> 中文AI字幕 -> 含 zh 的字幕 -> 第一条
+        priority_lans = ("zh-CN", "zh-Hans", "ai-zh", "zh-HK", "zh-TW")
+        chosen = None
+        for lan in priority_lans:
+            for item in subtitles:
+                if item.get("lan") == lan and item.get("subtitle_url"):
+                    chosen = item
+                    break
+            if chosen:
+                break
+        if not chosen:
+            for item in subtitles:
+                if "zh" in str(item.get("lan", "")).lower() and item.get("subtitle_url"):
+                    chosen = item
+                    break
+        if not chosen:
+            chosen = subtitles[0]
+
+        sub_url = str(chosen.get("subtitle_url") or "").strip()
+        if not sub_url:
+            return "", ""
+        if sub_url.startswith("//"):
+            sub_url = "https:" + sub_url
+
+        sr = requests.get(sub_url, headers=headers, timeout=8).json()
+        body = sr.get("body") or []
+        if not body:
+            return "", ""
+
+        segs = []
+        for entry in body:
+            txt = str(entry.get("content", "")).strip()
+            if not txt:
+                continue
+            segs.append({
+                "start": float(entry.get("from", 0.0)),
+                "end": float(entry.get("to", 0.0)),
+                "text": txt,
+            })
+        if not segs:
+            return "", ""
+
+        lan_doc = chosen.get("lan_doc") or chosen.get("lan") or "B站字幕"
+        label = f"B站字幕 ({lan_doc})"
+        return format_segments_for_prompt(segs, max_chars=5500), label
+    except Exception as e:
+        print(f"[-] 拉取 B站 字幕失败(可忽略): {e}")
+        return "", ""
+
+
+def _fetch_bilibili_danmaku_structured(
+    cid: Any,
+    duration: int,
+    headers: Dict[str, str],
+    max_items: int = 45,
+) -> Tuple[str, List[Tuple[float, List[str]]]]:
+    """
+    抓取视频弹幕并计算密度波峰。
+    返回: (sampled_danmaku_text, peak_events=[(peak_sec, [sample_danmakus]), ...])
+    """
+    if not cid:
+        return "", []
     try:
         r = requests.get(f"https://comment.bilibili.com/{cid}.xml", headers=headers, timeout=8)
         if r.status_code != 200 or not r.content:
-            return ""
+            return "", []
         root = ET.fromstring(r.content)
         entries: List[Tuple[float, str]] = []
         for d in root.findall("d"):
@@ -121,27 +281,70 @@ def _fetch_bilibili_danmaku(cid: Any, headers: Dict[str, str], max_items: int = 
                 continue
             p_attr = d.attrib.get("p", "")
             try:
-                t_sec = float(p_attr.split(",", 1)[0])
+                t_sec = max(0.0, float(p_attr.split(",", 1)[0]))
             except Exception:
                 t_sec = 0.0
             entries.append((t_sec, txt.replace("\n", " ")[:60]))
 
         if not entries:
-            return ""
+            return "", []
         entries.sort(key=lambda x: x[0])
+
+        # 1. 均匀采样弹幕作为全片氛围参考
         if len(entries) > max_items:
             step = len(entries) / max_items
             sampled = [entries[int(i * step)] for i in range(max_items)]
         else:
             sampled = entries
-        return "\n".join(f"[{_format_ts(t)}] {txt}" for t, txt in sampled)
+        sampled_text = "\n".join(f"[{_format_ts(t)}] {txt}" for t, txt in sampled)
+
+        # 2. 按时间桶检测弹幕密度波峰
+        total_dur = max(float(duration or 0), entries[-1][0], 10.0)
+        bucket_sec = max(5.0, min(15.0, total_dur / 20.0))
+        buckets: Dict[int, List[Tuple[float, str]]] = {}
+        for t_sec, txt in entries:
+            b_idx = int(t_sec // bucket_sec)
+            buckets.setdefault(b_idx, []).append((t_sec, txt))
+
+        counts = [len(v) for v in buckets.values()]
+        if not counts:
+            return sampled_text, []
+        med = statistics.median(counts)
+        threshold = max(3.0, med * 1.6)
+        min_gap = max(8.0, total_dur / 12.0)
+
+        ranked_buckets = sorted(
+            ((idx, items) for idx, items in buckets.items() if len(items) >= threshold),
+            key=lambda kv: len(kv[1]),
+            reverse=True,
+        )
+        peak_events: List[Tuple[float, List[str]]] = []
+        for b_idx, items in ranked_buckets:
+            center_t = min(total_dur - 1.0, (b_idx + 0.5) * bucket_sec)
+            if any(abs(center_t - pt) < min_gap for pt, _ in peak_events):
+                continue
+            # 去重收集代表性高能弹幕
+            seen_txt = set()
+            rep_texts: List[str] = []
+            for _, dt in items:
+                if dt not in seen_txt:
+                    seen_txt.add(dt)
+                    rep_texts.append(dt)
+                if len(rep_texts) >= 3:
+                    break
+            peak_events.append((round(center_t, 2), rep_texts))
+            if len(peak_events) >= 3:
+                break
+
+        peak_events.sort(key=lambda x: x[0])
+        return sampled_text, peak_events
     except Exception as e:
         print(f"[-] 抓取弹幕失败(可忽略): {e}")
-        return ""
+        return "", []
 
 
 def _fetch_video_info_and_stream(bvid: str) -> Tuple[Optional[str], Optional[Dict[str, Any]], Optional[str]]:
-    """获取视频元数据、弹幕摘要并提取低清晰度 (360P) 视频流下载直链"""
+    """获取视频元数据、官方字幕、弹幕波峰并提取低清晰度 (360P) 视频流下载直链"""
     headers, cookies = _get_bilibili_cookies_and_headers()
     view_url = os.getenv("BILIBILI_VIEW_URL", "https://api.bilibili.com/x/web-interface/view")
 
@@ -152,15 +355,22 @@ def _fetch_video_info_and_stream(bvid: str) -> Tuple[Optional[str], Optional[Dic
 
         v_data = r_v.get("data", {})
         cid = v_data.get("cid")
+        duration = int(v_data.get("duration", 0) or 0)
+        danmaku_text, peak_events = _fetch_bilibili_danmaku_structured(cid, duration, headers)
+        subtitle_text, subtitle_source = _fetch_bilibili_subtitles(bvid, cid, headers, cookies)
+
         meta = {
             "bvid": bvid,
             "cid": cid,
             "title": v_data.get("title", ""),
             "owner": v_data.get("owner", {}).get("name", ""),
-            "duration": v_data.get("duration", 0),
+            "duration": duration,
             "desc": (v_data.get("desc", "") or "")[:500],
             "pic": v_data.get("pic", ""),
-            "danmaku": _fetch_bilibili_danmaku(cid, headers),
+            "danmaku": danmaku_text,
+            "danmaku_peaks": peak_events,
+            "subtitle_text": subtitle_text,
+            "subtitle_source": subtitle_source,
         }
 
         play_api = os.getenv("BILIBILI_PLAYURL", "https://api.bilibili.com/x/player/playurl")
@@ -180,16 +390,16 @@ def _fetch_video_info_and_stream(bvid: str) -> Tuple[Optional[str], Optional[Dic
 
 
 def _download_raw_stream(stream_url: str, raw_path: Path, duration: int) -> Tuple[int, Optional[str]]:
-    """流式下载 360P 视频流，限制体积上限 25MB 防止撑爆 2G 服务器"""
+    """流式下载 360P 视频流，限制体积上限 40MB 防止撑爆 2G 服务器"""
     headers, _ = _get_bilibili_cookies_and_headers()
     try:
         print(f"[*] 正在流式下载 B站视频流 (时长: {duration}秒)...")
-        resp = requests.get(stream_url, headers=headers, stream=True, timeout=20)
+        resp = requests.get(stream_url, headers=headers, stream=True, timeout=25)
         if resp.status_code >= 400:
             resp.close()
             return 0, f"视频流 HTTP {resp.status_code}"
         total_downloaded = 0
-        max_bytes = 25 * 1024 * 1024
+        max_bytes = 40 * 1024 * 1024
 
         with open(raw_path, "wb") as f_raw:
             for chunk in resp.iter_content(chunk_size=64 * 1024):
@@ -230,113 +440,158 @@ def _probe_duration_sec(video_path: Path, fallback_duration: int) -> float:
     return float(max(1, fallback_duration or 10))
 
 
-def _compose_storyboard_grids(
-    frame_items: List[Tuple[str, Path]],
-    cols: int = 3,
-    rows: int = 3,
-    tile_w: int = 320,
-) -> List[Tuple[str, str]]:
-    """将多张抽帧按时间顺序拼接成 3x3 紧凑分镜拼图，每格左上角印制 [MM:SS] 时间戳"""
-    if not frame_items:
+def _detect_scene_cuts(raw_path: Path, threshold: float = 0.30) -> List[float]:
+    """通过 ffmpeg scene filter 检测转场/切镜时间点（秒）"""
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-i", str(raw_path),
+                "-vf", f"select='gt(scene,{threshold})',showinfo",
+                "-vsync", "vfr",
+                "-f", "null",
+                "-",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="ignore",
+            timeout=25,
+        )
+        cuts: List[float] = []
+        for m in re.finditer(r"pts_time:([0-9]+(?:\.[0-9]+)?)", proc.stderr or ""):
+            t = float(m.group(1))
+            if t > 0.3:
+                cuts.append(t)
+        return cuts
+    except Exception as e:
+        print(f"[-] 场景切镜检测异常(回退均匀抽帧): {e}")
         return []
 
-    gutter = 6
-    per_sheet = max(1, cols * rows)
-    sheets: List[Tuple[str, str]] = []
-    font = ImageFont.load_default()
 
-    for start in range(0, len(frame_items), per_sheet):
-        chunk = frame_items[start:start + per_sheet]
-        tiles: List[Tuple[str, Image.Image]] = []
-        max_tile_h = 200
-        for ts_label, fp in chunk:
-            with Image.open(fp) as im:
-                rgb = im.convert("RGB")
-                w, h = rgb.size
-                tile_h = max(1, int(round(h * (tile_w / max(1, w)))))
-                resized = rgb.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
-                max_tile_h = max(max_tile_h, tile_h)
-                tiles.append((ts_label, resized))
-
-        actual_rows = max(1, (len(tiles) + cols - 1) // cols)
-        actual_cols = min(cols, len(tiles)) if actual_rows == 1 else cols
-        canvas_w = actual_cols * tile_w + (actual_cols + 1) * gutter
-        canvas_h = actual_rows * max_tile_h + (actual_rows + 1) * gutter
-        canvas = Image.new("RGB", (canvas_w, canvas_h), (20, 22, 28))
-        draw = ImageDraw.Draw(canvas)
-
-        for idx, (ts_label, tile_im) in enumerate(tiles):
-            r = idx // cols
-            c = idx % cols
-            x = gutter + c * (tile_w + gutter)
-            y = gutter + r * (max_tile_h + gutter)
-            canvas.paste(tile_im, (x, y))
-            badge_text = f" {ts_label} "
-            bbox = draw.textbbox((0, 0), badge_text, font=font)
-            bw = (bbox[2] - bbox[0]) + 8
-            bh = (bbox[3] - bbox[1]) + 6
-            draw.rectangle([x + 4, y + 4, x + 4 + bw, y + 4 + bh], fill=(0, 0, 0))
-            draw.text((x + 8, y + 7), badge_text, fill=(255, 230, 120), font=font)
-
-        buf = io.BytesIO()
-        canvas.save(buf, format="JPEG", quality=80, optimize=True)
-        b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-        sheet_idx = (start // per_sheet) + 1
-        label = f"分镜拼图 {sheet_idx}（{chunk[0][0]} ~ {chunk[-1][0]}，从左到右、从上到下共 {len(chunk)} 帧）"
-        sheets.append((label, f"data:image/jpeg;base64,{b64}"))
-
-    return sheets
-
-
-def _download_and_extract_keyframes(
-    stream_url: str,
-    bvid: str,
-    duration: int,
+def _select_keyframe_timestamps(
+    clip_sec: float,
     max_frames: int,
+    scene_cuts: List[float],
+    danmaku_peaks: List[Tuple[float, List[str]]],
+) -> List[Tuple[float, str]]:
+    """
+    综合「弹幕高能峰 + 首尾锚点 + 场景切换点 + 空白区间均匀补全」，挑出最有信息量的 N 个关键时间点。
+    返回按时间升序排列的 [(ts_sec, tag), ...]
+    """
+    n_target = max(4, min(int(max_frames), 10))
+    safe_max_t = max(0.5, clip_sec - 0.5)
+    min_gap = max(2.2, clip_sec / (n_target * 1.8))
+
+    selected: List[Tuple[float, str]] = []
+
+    def _can_add(t: float, gap: float) -> bool:
+        return all(abs(t - st) >= gap for st, _ in selected)
+
+    def _add(t: float, tag: str, gap: float) -> bool:
+        t_clamped = round(max(0.2, min(safe_max_t, t)), 2)
+        if _can_add(t_clamped, gap):
+            selected.append((t_clamped, tag))
+            return True
+        return False
+
+    # 1. 弹幕密度高能点优先保留（最多 2 个）
+    for pt, _ in danmaku_peaks[:2]:
+        if pt <= clip_sec and len(selected) < n_target:
+            _add(pt, "高能", min_gap * 0.7)
+
+    # 2. 首尾锚点（>=12s 时保留开场和结尾画面）
+    if len(selected) < n_target:
+        _add(min(clip_sec * 0.04, 2.0), "开场", min_gap * 0.6)
+    if clip_sec >= 12.0 and len(selected) < n_target:
+        _add(max(clip_sec * 0.94, clip_sec - 3.0), "结尾", min_gap * 0.6)
+
+    # 3. 场景切镜点（取切镜后 0.35s 让画面稳定，避开黑场过渡帧）
+    for cut_t in scene_cuts:
+        if len(selected) >= n_target:
+            break
+        _add(cut_t + 0.35, "切镜", min_gap)
+
+    # 4. 补足剩余配额：总是挑当前最大的时间空隙中点插入，避免漏掉长时间无切镜片段
+    while len(selected) < n_target:
+        pts = sorted([0.0] + [t for t, _ in selected] + [clip_sec])
+        best_gap = -1.0
+        best_mid = clip_sec / 2.0
+        for a, b in zip(pts[:-1], pts[1:]):
+            if (b - a) > best_gap:
+                best_gap = b - a
+                best_mid = (a + b) / 2.0
+        if best_gap < 1.0:
+            break
+        if not _add(best_mid, "关键帧", 0.5):
+            break
+
+    selected.sort(key=lambda x: x[0])
+    return selected[:n_target]
+
+
+def _extract_smart_keyframes(
+    raw_path: Path,
+    bvid: str,
+    clip_sec: float,
+    max_frames: int,
+    danmaku_peaks: List[Tuple[float, List[str]]],
 ) -> Tuple[List[Tuple[str, str]], Optional[str]]:
-    """下载轻量视频，均匀抽帧并合成为紧凑分镜拼图 (大幅降低多模态延迟)"""
+    """从已下载的 raw_path 中按切镜 + 弹幕高能点精准抽取 640px 高清关键帧并盖时间戳"""
     cache_dir = _ensure_cache_dir()
     stamp = int(time.time() * 1000)
-    raw_path = cache_dir / f"{bvid}_{stamp}_raw.mp4"
-    frames_dir = cache_dir / f"{bvid}_{stamp}_frames"
+    frames_dir = cache_dir / f"{bvid}_{stamp}_hdframes"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    font = _load_badge_font(16)
 
     try:
-        total_bytes, dl_err = _download_raw_stream(stream_url, raw_path, duration)
-        if dl_err:
-            return [], dl_err
+        scene_cuts = _detect_scene_cuts(raw_path, threshold=0.30)
+        targets = _select_keyframe_timestamps(clip_sec, max_frames, scene_cuts, danmaku_peaks)
+        print(f"[*] 智能抽帧计划: 时长 {clip_sec:.1f}s, 检出切镜 {len(scene_cuts)} 处, 抽取 {len(targets)} 张 640px 高清帧")
 
-        clip_sec = _probe_duration_sec(raw_path, duration)
-        target_frames = max(4, min(max_frames, int(clip_sec) if clip_sec >= 4 else 4))
-        fps_val = target_frames / max(1.0, clip_sec)
-        fps_expr = f"fps={fps_val:.5f}"
+        frames_out: List[Tuple[str, str]] = []
+        for idx, (ts_sec, tag) in enumerate(targets, 1):
+            out_fp = frames_dir / f"kf_{idx:02d}.jpg"
+            cmd = [
+                "ffmpeg", "-y",
+                "-ss", f"{ts_sec:.2f}",
+                "-i", str(raw_path),
+                "-frames:v", "1",
+                "-vf", "scale=640:-2",
+                "-q:v", "4",
+                str(out_fp),
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            if res.returncode != 0 or not out_fp.is_file() or out_fp.stat().st_size < 1024:
+                continue
 
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        print(f"[*] 正在抽取关键帧 (片段 {clip_sec:.1f}s, 目标 {target_frames} 帧, 原体积 {total_bytes} bytes)...")
-        cmd = [
-            "ffmpeg", "-y", "-i", str(raw_path),
-            "-vf", f"scale=480:-2,{fps_expr}",
-            "-frames:v", str(max_frames),
-            "-q:v", "6",
-            str(frames_dir / "frame_%03d.jpg"),
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
-        frame_files = sorted(frames_dir.glob("frame_*.jpg"))
-        if res.returncode != 0 or not frame_files:
-            return [], "ffmpeg 关键帧抽取失败"
+            with Image.open(out_fp) as im:
+                rgb = im.convert("RGB")
+                draw = ImageDraw.Draw(rgb)
+                ts_str = _format_ts(ts_sec)
+                badge_text = f" {ts_str} {tag} " if tag == "高能" else f" {ts_str} "
+                bbox = draw.textbbox((0, 0), badge_text, font=font)
+                bw = (bbox[2] - bbox[0]) + 10
+                bh = (bbox[3] - bbox[1]) + 8
+                bg_color = (180, 35, 35) if tag == "高能" else (15, 18, 24)
+                txt_color = (255, 255, 255) if tag == "高能" else (255, 232, 130)
+                draw.rectangle([8, 8, 8 + bw, 8 + bh], fill=bg_color)
+                draw.text((13, 12), badge_text, fill=txt_color, font=font)
 
-        n = len(frame_files)
-        frame_items: List[Tuple[str, Path]] = []
-        for idx, fp in enumerate(frame_files):
-            ts_sec = (idx / max(1, n - 1)) * clip_sec if n > 1 else 0.0
-            frame_items.append((_format_ts(ts_sec), fp))
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=82, optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+                label = f"关键帧 {len(frames_out) + 1} | {ts_str} ({tag})"
+                frames_out.append((label, f"data:image/jpeg;base64,{b64}"))
 
-        sheets = _compose_storyboard_grids(frame_items)
-        print(f"[+] 分镜拼图合成就绪: {len(frame_items)} 帧 -> {len(sheets)} 张拼图")
-        return sheets, None
+        if not frames_out:
+            return [], "ffmpeg 智能关键帧抽取失败"
+
+        print(f"[+] 智能高清关键帧就绪: {len(frames_out)} 张 (640px)")
+        return frames_out, None
     except Exception as e:
-        return [], f"抽帧处理异常: {e}"
+        return [], f"关键帧抽取异常: {e}"
     finally:
-        raw_path.unlink(missing_ok=True)
         if frames_dir.exists():
             shutil.rmtree(frames_dir, ignore_errors=True)
 
@@ -370,7 +625,13 @@ def _download_and_slim_video(stream_url: str, bvid: str, duration: int) -> Tuple
         raw_path.unlink(missing_ok=True)
 
 
-def _build_video_analysis_prompt(meta: Dict[str, Any], focus_prompt: Optional[str], degraded_reason: Optional[str] = None) -> str:
+def _build_video_analysis_prompt(
+    meta: Dict[str, Any],
+    focus_prompt: Optional[str],
+    transcript_text: str = "",
+    transcript_source: str = "",
+    degraded_reason: Optional[str] = None,
+) -> str:
     dur_str = _format_ts(meta.get("duration", 0))
     lines = [
         f"你现在是元气、聪颖且观察敏锐的猫娘「阿橘」，请解析这段 B站视频：",
@@ -379,15 +640,27 @@ def _build_video_analysis_prompt(meta: Dict[str, Any], focus_prompt: Optional[st
     ]
     if meta.get("desc"):
         lines.append(f"· 简介：{meta['desc']}")
+    if transcript_text:
+        src_note = f"（来源: {transcript_source}）" if transcript_source else ""
+        lines.append(f"\n【完整时间轴台词 / 字幕{src_note}】:\n{transcript_text}")
+    peaks = meta.get("danmaku_peaks") or []
+    if peaks:
+        peak_lines = [
+            f"- [{_format_ts(pt)}] {' / '.join(msgs)}"
+            for pt, msgs in peaks
+        ]
+        lines.append(f"\n【弹幕高能波峰】:\n" + "\n".join(peak_lines))
     if meta.get("danmaku"):
-        lines.append(f"\n【采样弹幕（含出现时间点）】:\n{meta['danmaku']}")
+        lines.append(f"\n【全片采样弹幕（含出现时间点）】:\n{meta['danmaku']}")
     if degraded_reason:
-        lines.append(f"\n（注：视频流受限未能直取正片画面：{degraded_reason}，请基于元信息、封面与弹幕客观解析并向群友坦诚说明，不要编造没看到的画面。）")
+        lines.append(
+            f"\n（注：视频流受限未能直取正片画面：{degraded_reason}，请基于元信息、字幕、封面与弹幕客观解析并向群友坦诚说明，不要编造没看到的画面。）"
+        )
     else:
         lines.append(
-            "\n请结合抽帧画面、画面文字、弹幕与剧情走向，输出清爽的纯文本解析（严禁使用 **加粗** 或 ## 井号等 Markdown 语法）：\n"
-            "1. 【全片时间轴与关键分镜】（按 00:00 分秒标注各段场景、动作与文字）；\n"
-            "2. 【核心亮点与弹幕名梗】（指出画面细节、弹幕高能或反转）；\n"
+            "\n请融合【台词字幕/语音识别】、【关键帧高清画面】与【高能弹幕】，输出清爽的纯文本解析（严禁使用 **加粗** 或 ## 井号等 Markdown 语法）：\n"
+            "1. 【全片时间轴与核心内容】（按 00:00 分秒梳理 UP 主讲了什么、各段画面场景与核心观点）；\n"
+            "2. 【高能亮点与名梗】（结合关键帧细节与弹幕波峰指出名场面或反转）；\n"
             "3. 【阿橘深度观后感】（以自然活泼的猫猫口吻点评）。"
         )
     if focus_prompt:
@@ -403,28 +676,69 @@ async def _analyze_via_openai_vision(
 ) -> str:
     frames: List[Tuple[str, str]] = []
     degraded_reason = stream_err
+    transcript_text = meta.get("subtitle_text", "") or ""
+    transcript_source = meta.get("subtitle_source", "") or ""
 
     if stream_url:
-        frames, kf_err = await asyncio.to_thread(
-            _download_and_extract_keyframes,
-            stream_url,
-            meta["bvid"],
-            int(meta.get("duration") or 0),
-            max(4, BILIBILI_VIDEO_MAX_FRAMES),
-        )
-        if kf_err and not frames:
-            degraded_reason = kf_err
+        cache_dir = _ensure_cache_dir()
+        raw_path = cache_dir / f"{meta['bvid']}_{int(time.time() * 1000)}_raw.mp4"
+        try:
+            total_bytes, dl_err = await asyncio.to_thread(
+                _download_raw_stream, stream_url, raw_path, int(meta.get("duration") or 0)
+            )
+            if dl_err:
+                degraded_reason = dl_err
+            else:
+                clip_sec = await asyncio.to_thread(
+                    _probe_duration_sec, raw_path, int(meta.get("duration") or 0)
+                )
+                print(f"[+] B站视频流就绪: {total_bytes} bytes (片段时长 {clip_sec:.1f}s)")
+
+                # 1. 无官方/AI字幕时，从音轨走 SenseVoice / 云端 ASR 提取带时间轴完整口播
+                if not transcript_text and ASR_ENABLED:
+                    print("[*] 未命中官方/AI字幕，正在抽取音轨执行 ASR 语音识别...")
+                    segs, eng_label, asr_err = await transcribe_audio_segments(
+                        str(raw_path),
+                        max_seconds=ASR_MAX_VIDEO_SECONDS,
+                        timestamped=True,
+                    )
+                    if segs:
+                        transcript_text = format_segments_for_prompt(segs, max_chars=5500)
+                        transcript_source = eng_label
+                        print(f"[+] 视频音轨 ASR 完成 ({eng_label}): {len(segs)} 段台词, {len(transcript_text)} 字符")
+                    elif asr_err:
+                        print(f"[-] 视频音轨 ASR 未出结果(继续视觉解析): {asr_err}")
+
+                # 2. 基于切镜 + 弹幕密度峰抽取 640px 高清关键帧
+                frames, kf_err = await asyncio.to_thread(
+                    _extract_smart_keyframes,
+                    raw_path,
+                    meta["bvid"],
+                    clip_sec,
+                    max(4, BILIBILI_VIDEO_MAX_FRAMES),
+                    meta.get("danmaku_peaks") or [],
+                )
+                if kf_err and not frames:
+                    degraded_reason = kf_err
+        finally:
+            raw_path.unlink(missing_ok=True)
 
     cover_b64 = None
     if not frames and meta.get("pic"):
         cover_b64 = await fetch_image_as_base64(meta["pic"])
 
-    prompt_text = _build_video_analysis_prompt(meta, focus_prompt, degraded_reason=degraded_reason if not frames else None)
+    prompt_text = _build_video_analysis_prompt(
+        meta,
+        focus_prompt,
+        transcript_text=transcript_text,
+        transcript_source=transcript_source,
+        degraded_reason=degraded_reason if not frames else None,
+    )
     content_parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
 
     if frames:
-        for ts_label, data_url in frames:
-            content_parts.append({"type": "text", "text": f"[{ts_label}]"})
+        for label, data_url in frames:
+            content_parts.append({"type": "text", "text": f"[{label}]"})
             content_parts.append({"type": "image_url", "image_url": {"url": data_url}})
     elif cover_b64:
         content_parts.append({"type": "text", "text": "[视频封面图]"})
@@ -435,7 +749,7 @@ async def _analyze_via_openai_vision(
     resp = await client.chat.completions.create(
         model=target_model,
         messages=[{"role": "user", "content": content_parts}],
-        max_tokens=1200,
+        max_tokens=1600,
         temperature=0.8,
         reasoning_effort="low",
         timeout=BILIBILI_VIDEO_TIMEOUT,
@@ -449,7 +763,7 @@ async def _analyze_via_openai_vision(
 
 
 async def analyze_bilibili_video(url: str, focus_prompt: Optional[str] = None) -> str:
-    """B站视频视觉深度解析主函数 (自动适配 OpenAI 关键帧+弹幕 与 Google 原生视频协议)"""
+    """B站视频多模态深度解析主函数 (自动适配 OpenAI 字幕/ASR+高清关键帧+弹幕 与 Google 原生视频协议)"""
     bvid = await asyncio.to_thread(extract_bvid_from_url, url)
     if not bvid:
         return "未能从你提供的链接中识别到有效的 B站 BV号 或短链喵，请检查链接是否正确~"
@@ -480,7 +794,12 @@ async def analyze_bilibili_video(url: str, focus_prompt: Optional[str] = None) -
                 b64_video = base64.b64encode(f_slim.read()).decode("utf-8")
 
             api_endpoint, api_headers = build_google_endpoint(BASE_URL, API_KEY, MODEL_NAME)
-            prompt_text = _build_video_analysis_prompt(meta, focus_prompt)
+            prompt_text = _build_video_analysis_prompt(
+                meta,
+                focus_prompt,
+                transcript_text=meta.get("subtitle_text", "") or "",
+                transcript_source=meta.get("subtitle_source", "") or "",
+            )
             payload = {
                 "contents": [
                     {

@@ -43,9 +43,23 @@ LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "medium").strip().lower
 LLM_PROTOCOL = os.getenv("LLM_PROTOCOL", "google").lower()  # "google" (推荐: 支持原生视频/原生音频/思维链) | "openai" (通用兼容)
 AGENT_MAX_TOOL_ROUNDS = int(os.getenv("AGENT_MAX_TOOL_ROUNDS", "8"))
 BILIBILI_VIDEO_ENABLED = os.getenv("BILIBILI_VIDEO_ENABLED", "true").lower() in ("true", "1", "yes")
-BILIBILI_VIDEO_MAX_FRAMES = int(os.getenv("BILIBILI_VIDEO_MAX_FRAMES", "9"))
+BILIBILI_VIDEO_MAX_FRAMES = int(os.getenv("BILIBILI_VIDEO_MAX_FRAMES", "8"))
 BILIBILI_VIDEO_MODEL = os.getenv("BILIBILI_VIDEO_MODEL", "").strip()
 BILIBILI_VIDEO_TIMEOUT = float(os.getenv("BILIBILI_VIDEO_TIMEOUT", "180.0"))
+BILIBILI_SESSDATA = os.getenv("BILIBILI_SESSDATA", "").strip()
+
+# 语音识别 (ASR) 配置：用于 QQ 语音消息转文字 & B站无字幕视频音轨识别
+ASR_ENABLED = os.getenv("ASR_ENABLED", "true").lower() in ("true", "1", "yes")
+ASR_PROVIDER = os.getenv("ASR_PROVIDER", "auto").strip().lower()  # auto | local | openai | off
+ASR_LOCAL_MODEL_DIR = os.getenv("ASR_LOCAL_MODEL_DIR", "/home/ubuntu/catgirl_models/sense-voice-int8").strip()
+ASR_LOCAL_VAD_PATH = os.getenv("ASR_LOCAL_VAD_PATH", "/home/ubuntu/catgirl_models/silero_vad.onnx").strip()
+ASR_LOCAL_THREADS = int(os.getenv("ASR_LOCAL_THREADS", "2"))
+ASR_LOCAL_LANGUAGE = os.getenv("ASR_LOCAL_LANGUAGE", "auto").strip()
+ASR_API_BASE = os.getenv("ASR_API_BASE", "").strip()
+ASR_API_KEY = os.getenv("ASR_API_KEY", "").strip()
+ASR_MODEL = os.getenv("ASR_MODEL", "FunAudioLLM/SenseVoiceSmall").strip()
+ASR_TIMEOUT = float(os.getenv("ASR_TIMEOUT", "120.0"))
+ASR_MAX_VIDEO_SECONDS = int(os.getenv("ASR_MAX_VIDEO_SECONDS", "600"))
 LLM_RATE_LIMIT_RETRIES = int(os.getenv("LLM_RATE_LIMIT_RETRIES", "4"))  # 429/5xx 最大重试次数
 LLM_RETRY_BASE_DELAY = float(os.getenv("LLM_RETRY_BASE_DELAY", "2.0"))  # 首次退避等待 (秒)
 LLM_RETRY_MAX_DELAY = float(os.getenv("LLM_RETRY_MAX_DELAY", "20.0"))   # 单次退避上限 (秒)
