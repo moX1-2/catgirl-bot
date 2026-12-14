@@ -13,7 +13,9 @@ B站视频多模态深度解析模块 (字幕/ASR 语音识别 + 切镜/弹幕�
 
 import asyncio
 import base64
+import difflib
 import hashlib
+import html
 import io
 import os
 import re
@@ -176,6 +178,166 @@ def _sign_wbi_params(params: Dict[str, Any], mixin_key: str) -> Dict[str, Any]:
     query = urllib.parse.urlencode(signed)
     signed["w_rid"] = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
     return signed
+
+
+def _build_wbi_url(base_url: str, params: Dict[str, Any], mixin_key: str) -> str:
+    """构造严格遵循 RFC3986 (%20 空格编码) 的 WBI 签名请求 URL"""
+    cleaned = {
+        k: "".join(ch for ch in str(v) if ch not in "!'()*")
+        for k, v in params.items()
+    }
+    if not mixin_key:
+        return f"{base_url}?{urllib.parse.urlencode(sorted(cleaned.items()), quote_via=urllib.parse.quote)}"
+    cleaned["wts"] = str(int(time.time()))
+    query = urllib.parse.urlencode(sorted(cleaned.items()), quote_via=urllib.parse.quote)
+    w_rid = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
+    return f"{base_url}?{query}&w_rid={w_rid}"
+
+
+def _norm_match_str(s: str) -> str:
+    if not s:
+        return ""
+    s = html.unescape(re.sub(r"<[^>]+>", "", s)).lower()
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", s)
+
+
+def _score_bilibili_candidate(query_title: str, query_uploader: str, cand_title: str, cand_author: str) -> Tuple[float, float, float]:
+    """返回 (综合分, 标题相似度, UP主匹配度)"""
+    qt = _norm_match_str(query_title)
+    ct = _norm_match_str(cand_title)
+    if not qt or not ct:
+        title_sim = 0.0
+    else:
+        title_sim = difflib.SequenceMatcher(None, qt, ct).ratio()
+        if qt == ct:
+            title_sim = 1.0
+        elif (len(qt) >= 10 and qt in ct) or (len(ct) >= 10 and ct in qt):
+            title_sim = max(title_sim, 0.86)
+        elif (len(qt) >= 6 and qt in ct) or (len(ct) >= 6 and ct in qt):
+            title_sim = max(title_sim, 0.68)
+
+    qu = _norm_match_str(query_uploader)
+    cu = _norm_match_str(cand_author)
+    if qu and cu:
+        if qu == cu:
+            up_sim = 1.0
+        elif (len(qu) >= 2 and qu in cu) or (len(cu) >= 2 and cu in qu):
+            up_sim = 0.88
+        else:
+            up_sim = difflib.SequenceMatcher(None, qu, cu).ratio()
+        total = title_sim * 0.65 + up_sim * 0.35
+    else:
+        up_sim = 0.0
+        total = title_sim
+    return total, title_sim, up_sim
+
+
+def search_bilibili_videos_by_title(
+    title: str,
+    uploader: str = "",
+    limit: int = 5,
+) -> Tuple[Optional[str], List[Dict[str, Any]], Optional[str]]:
+    """
+    通过 B站 WBI 综合搜索 (search/all/v2) 按标题与 UP主名检索视频。
+    返回: (高置信度锁定的 bvid 或 None, 排序后的候选列表, 错误信息或 None)
+    """
+    clean_title = (title or "").strip()
+    clean_up = (uploader or "").strip()
+    if not clean_title and not clean_up:
+        return None, [], "未提供视频标题或 UP主信息"
+
+    headers, cookies = _get_bilibili_cookies_and_headers()
+    headers["Referer"] = "https://search.bilibili.com/"
+    mixin_key = _get_wbi_mixin_key(headers, cookies)
+
+    # 构造渐进式检索词：优先标题主段，兼顾超长分段标题
+    queries: List[str] = []
+    if clean_title:
+        first_seg = re.split(r"[|｜丨/\n]", clean_title)[0].strip()
+        if len(clean_title) <= 36:
+            queries.append(clean_title)
+        elif first_seg and len(first_seg) >= 6:
+            queries.append(first_seg[:36])
+            queries.append(clean_title[:40])
+        else:
+            queries.append(clean_title[:36])
+        if clean_up:
+            short_t = (first_seg if len(first_seg) >= 4 else clean_title)[:20]
+            q_combo = f"{short_t} {clean_up}".strip()
+            if q_combo not in queries:
+                queries.append(q_combo)
+    elif clean_up:
+        queries.append(clean_up)
+
+    seen_bvids = set()
+    raw_items: List[Dict[str, Any]] = []
+    last_err: Optional[str] = None
+
+    for kw in queries[:2]:
+        try:
+            url = _build_wbi_url(
+                "https://api.bilibili.com/x/web-interface/wbi/search/all/v2",
+                {"keyword": kw},
+                mixin_key,
+            )
+            r = requests.get(url, headers=headers, cookies=cookies, timeout=8)
+            if r.status_code != 200:
+                last_err = f"搜索 HTTP {r.status_code}"
+                continue
+            payload = r.json()
+            if payload.get("code") != 0:
+                last_err = payload.get("message") or f"code={payload.get('code')}"
+                continue
+            blocks = (payload.get("data") or {}).get("result") or []
+            for block in blocks:
+                if not isinstance(block, dict) or block.get("result_type") != "video":
+                    continue
+                for it in (block.get("data") or []):
+                    bvid = str(it.get("bvid") or "").strip()
+                    if not bvid or bvid in seen_bvids:
+                        continue
+                    seen_bvids.add(bvid)
+                    c_title = html.unescape(re.sub(r"<[^>]+>", "", str(it.get("title") or ""))).strip()
+                    c_author = str(it.get("author") or "").strip()
+                    c_dur = str(it.get("duration") or "").strip()
+                    c_play = it.get("play", 0)
+                    score, t_sim, u_sim = _score_bilibili_candidate(clean_title, clean_up, c_title, c_author)
+                    raw_items.append({
+                        "bvid": bvid,
+                        "title": c_title,
+                        "author": c_author,
+                        "duration": c_dur,
+                        "play": c_play,
+                        "score": score,
+                        "title_sim": t_sim,
+                        "up_sim": u_sim,
+                    })
+            # 如果第一轮搜索就已经找到高置信度命中，无需再发第二次请求
+            if any(
+                (clean_up and x["up_sim"] >= 0.75 and x["title_sim"] >= 0.45)
+                or (not clean_up and x["title_sim"] >= 0.85)
+                for x in raw_items
+            ):
+                break
+        except Exception as e:
+            last_err = str(e)
+
+    if not raw_items:
+        return None, [], last_err or "未在 B站 检索到匹配视频"
+
+    raw_items.sort(key=lambda x: x["score"], reverse=True)
+    top = raw_items[0]
+    second_score = raw_items[1]["score"] if len(raw_items) > 1 else 0.0
+
+    confident = False
+    if clean_up:
+        if (top["up_sim"] >= 0.75 and top["title_sim"] >= 0.45) or (top["title_sim"] >= 0.85 and top["up_sim"] >= 0.4):
+            confident = True
+    else:
+        if top["title_sim"] >= 0.90 or (top["title_sim"] >= 0.78 and (top["score"] - second_score) >= 0.10):
+            confident = True
+
+    return (top["bvid"] if confident else None), raw_items[:limit], None
 
 
 def _fetch_bilibili_subtitles(
@@ -762,11 +924,41 @@ async def _analyze_via_openai_vision(
     return header_info + output_text
 
 
-async def analyze_bilibili_video(url: str, focus_prompt: Optional[str] = None) -> str:
-    """B站视频多模态深度解析主函数 (自动适配 OpenAI 字幕/ASR+高清关键帧+弹幕 与 Google 原生视频协议)"""
-    bvid = await asyncio.to_thread(extract_bvid_from_url, url)
+async def analyze_bilibili_video(
+    url: str = "",
+    focus_prompt: Optional[str] = None,
+    title: Optional[str] = None,
+    uploader: Optional[str] = None,
+) -> str:
+    """B站视频多模态深度解析主函数 (支持链接/BV号直接解析，或按截图标题+UP主自动检索锁定后解析)"""
+    bvid = await asyncio.to_thread(extract_bvid_from_url, url) if url else None
+
     if not bvid:
-        return "未能从你提供的链接中识别到有效的 B站 BV号 或短链喵，请检查链接是否正确~"
+        search_title = (title or "").strip()
+        # 容错：若模型把纯标题误传到了 url 字段里，自动当作标题检索
+        if not search_title and url and not re.search(r"https?://", url, re.I):
+            search_title = url.strip()
+        search_up = (uploader or "").strip()
+
+        if search_title or search_up:
+            print(f"[*] 未直接检测到 BV号，尝试按标题/UP主检索 B站视频: title={search_title[:30]!r}, up={search_up!r}")
+            matched_bvid, candidates, s_err = await asyncio.to_thread(
+                search_bilibili_videos_by_title, search_title, search_up, 5
+            )
+            if matched_bvid:
+                bvid = matched_bvid
+                print(f"[+] B站标题检索精准锁定视频: {bvid}")
+            elif candidates:
+                lines = ["未能百分百锁定唯一视频，请核对以下 B站 搜索候选，确认后传入具体 BV号 重新调用 analyze_bilibili_video:"]
+                for idx, c in enumerate(candidates, 1):
+                    lines.append(
+                        f"{idx}. {c['bvid']} | UP主: {c['author']} | 时长: {c['duration']} | 标题: {c['title']}"
+                    )
+                return "\n".join(lines)
+            else:
+                return f"未能通过标题/UP主在 B站 搜到对应视频（{s_err or '无匹配结果'}），请提供视频链接或 BV号 喵~"
+        else:
+            return "未能从你提供的信息中识别到有效的 B站 BV号、短链或视频标题喵，请检查输入~"
 
     async with _video_lock:
         print(f"[*] 开始解析 B站视频: {bvid}")

@@ -6,6 +6,7 @@
 """
 
 import os
+import html
 import json
 import time
 import random
@@ -31,6 +32,7 @@ from ..prompts import build_system_prompt
 from ..onebot.client import ws_send, call_api
 from ..onebot.context import fetch_recent_group_context, group_recent_messages
 from ..onebot.parser import clean_markdown_for_qq
+from ..tools.image import fetch_image_as_base64, is_image_rejection_error, strip_rejected_image_part
 from .client import get_llm_client
 
 _TZ_UTC8 = timezone(timedelta(hours=8))
@@ -207,16 +209,47 @@ async def _last_message_is_self(ws, group_id: str) -> bool:
     return False
 
 
-async def generate_ambient_message(recent_ctx: str = "") -> str:
-    """生成一句自然、简短、不触发工具的群聊冒泡文案 (复用静态 system 提示词命中缓存)"""
+async def generate_ambient_message(
+    recent_ctx: str = "",
+    image_urls: Optional[List[str]] = None,
+) -> str:
+    """生成一句自然、简短、不触发工具的群聊冒泡文案 (支持吃进群聊上下文及合并转发图片，复用静态 system 提示词命中缓存)"""
     client = get_llm_client()
     system_content = build_system_prompt(IMAGE_GEN_ENABLED, BILIBILI_VIDEO_ENABLED)
+
+    valid_images: List[str] = []
+    if image_urls:
+        target_urls = [html.unescape(u).strip() for u in image_urls[:6] if isinstance(u, str) and u.strip()]
+
+        async def _load_one_image(clean_u: str) -> Optional[str]:
+            if clean_u.startswith("data:image"):
+                return clean_u
+            b64 = await fetch_image_as_base64(clean_u)
+            if b64:
+                return b64
+            if clean_u.startswith("http"):
+                return clean_u
+            return None
+
+        loaded = await asyncio.gather(*[_load_one_image(u) for u in target_urls], return_exceptions=True)
+        for item in loaded:
+            if isinstance(item, str) and item:
+                valid_images.append(item)
 
     parts = []
     if recent_ctx:
         parts.append(recent_ctx)
+        if valid_images:
+            parts.append(
+                "【主动冒泡指令】请结合上面群友的聊天上下文以及附带的群聊/合并转发图片内容，自然顺着话题插一句话（如果图文都没啥可接的，就结合当前时间随便发一句慵懒可爱的猫猫日常碎碎念）。"
+            )
+        else:
+            parts.append(
+                "【主动冒泡指令】请顺着上面群友正在聊的话题自然插一句话（如果前面没啥话题，就结合当前时间随便发一句慵懒可爱的猫猫日常碎碎念）。"
+            )
+    elif valid_images:
         parts.append(
-            "【主动冒泡指令】请顺着上面群友正在聊的话题自然插一句话（如果前面没啥话题，就结合当前时间随便发一句慵懒可爱的猫猫日常碎碎念）。"
+            "【主动冒泡指令】群友刚发了图片/合并转发图包，请结合附带的图片内容自然插一句话吐槽或搭话。"
         )
     else:
         parts.append(
@@ -226,16 +259,48 @@ async def generate_ambient_message(recent_ctx: str = "") -> str:
     parts.append(get_utc8_wall_clock())
 
     user_prompt = "\n\n".join(parts)
-    resp = await client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=[
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": user_prompt},
-        ],
-        max_tokens=256,
-        temperature=0.95,
-        reasoning_effort="low",
-    )
+    if valid_images:
+        user_content: Any = [{"type": "text", "text": user_prompt}]
+        for img_idx, img_entry in enumerate(valid_images, 1):
+            user_content.append({"type": "text", "text": f"[群聊上下文图 {img_idx}]"})
+            user_content.append({"type": "image_url", "image_url": {"url": img_entry}})
+    else:
+        user_content = user_prompt
+
+    messages = [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": user_content},
+    ]
+    resp = None
+    for _img_attempt in range(4):
+        try:
+            resp = await client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=messages,
+                max_tokens=256,
+                temperature=0.95,
+                reasoning_effort="low",
+            )
+            break
+        except Exception as e_first:
+            if valid_images and is_image_rejection_error(e_first):
+                cur_content = messages[-1].get("content")
+                trimmed = strip_rejected_image_part(cur_content, e_first) if _img_attempt < 3 else None
+                if trimmed is not None:
+                    print(f"[-] [水群冒泡] 检测到单张上下文图片被拒/敏感，精准剔除后重试: {e_first}")
+                    messages[-1] = {"role": "user", "content": trimmed}
+                    valid_images = [
+                        p["image_url"]["url"]
+                        for p in trimmed
+                        if isinstance(p, dict) and p.get("type") == "image_url"
+                    ]
+                    continue
+                print(f"[-] [水群冒泡] 检测到失效或敏感上下文图片，自动降级为纯文本重试: {e_first}")
+                messages[-1] = {"role": "user", "content": user_prompt}
+                valid_images = []
+                continue
+            raise e_first
+
     raw_text = (resp.choices[0].message.content or "").strip()
     cleaned = clean_markdown_for_qq(raw_text).strip()
     if len(cleaned) > 160:
@@ -265,15 +330,23 @@ async def ambient_chat_tick(ws) -> int:
             continue
 
         try:
-            recent_ctx, _ = await fetch_recent_group_context(ws, int(gid), limit=8)
+            recent_ctx, context_images = await fetch_recent_group_context(
+                ws, int(gid), limit=8, max_context_images=6
+            )
             if not recent_ctx and int(gid) in group_recent_messages:
                 cached = list(group_recent_messages[int(gid)])[-6:]
                 if cached:
                     recent_ctx = "【群聊最近上下文背景】:\n" + "\n".join(
                         f"- {m['sender_name']}: {m['text']}" for m in cached
                     )
+                    if not context_images:
+                        for m in cached:
+                            for img_u in m.get("image_urls", []):
+                                if img_u not in context_images:
+                                    context_images.append(img_u)
+                        context_images = context_images[-6:]
 
-            text = await generate_ambient_message(recent_ctx)
+            text = await generate_ambient_message(recent_ctx, image_urls=context_images)
             if not text:
                 continue
 
@@ -286,7 +359,7 @@ async def ambient_chat_tick(ws) -> int:
             })
             record_group_bot_activity(gid, awaiting_human=True)
             sent_count += 1
-            print(f"[+] [水群冒泡] 已向群 {gid} 发送: {text}")
+            print(f"[+] [水群冒泡] 已向群 {gid} 发送 (上下文附图 {len(context_images)} 张): {text}")
         except Exception as e:
             print(f"[-] [水群冒泡] 群 {gid} 发送异常: {e}")
 

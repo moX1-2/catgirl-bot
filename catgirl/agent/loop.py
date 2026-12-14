@@ -48,7 +48,7 @@ from ..tools.fetch import fetch_web_page_content
 from ..tools.music import search_and_download_music, search_candidates_tool
 from ..tools.video import analyze_bilibili_video
 from ..workspace import workspace_manager
-from ..tools.image import fetch_image_as_base64
+from ..tools.image import fetch_image_as_base64, is_image_rejection_error, strip_rejected_image_part
 
 
 BASE_AGENT_TOOLS = [
@@ -138,23 +138,10 @@ async def ask_llm(
         messages_to_send.append({"role": "user", "content": prompt_text})
 
     try:
-        try:
-            # 第一轮决策推演
-            response = await client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=messages_to_send,
-                tools=active_tools,
-                tool_choice="auto",
-                max_tokens=LLM_MAX_TOKENS,
-                temperature=0.85,
-            )
-        except Exception as e_first:
-            err_str = str(e_first)
-            # 容错：如果群聊回溯的旧图片直链过期触发 404，自动降级为纯文本重试，绝不报错中断
-            if valid_images and ("404" in err_str or "Cannot fetch content" in err_str or "NotFoundError" in type(e_first).__name__):
-                print(f"[-] 检测到失效历史图片直链，自动降级为纯文本重试: {e_first}")
-                messages_to_send[-1] = {"role": "user", "content": prompt_text}
-                valid_images = []
+        # 第一轮决策推演（内置失效图链 404 与审核拦截 1026 精准剔图/纯文本降级自愈）
+        response = None
+        for _img_attempt in range(4):
+            try:
                 response = await client.chat.completions.create(
                     model=MODEL_NAME,
                     messages=messages_to_send,
@@ -163,7 +150,24 @@ async def ask_llm(
                     max_tokens=LLM_MAX_TOKENS,
                     temperature=0.85,
                 )
-            else:
+                break
+            except Exception as e_first:
+                if valid_images and is_image_rejection_error(e_first):
+                    cur_content = messages_to_send[-1].get("content")
+                    trimmed = strip_rejected_image_part(cur_content, e_first) if _img_attempt < 3 else None
+                    if trimmed is not None:
+                        print(f"[-] 检测到单张图片被拒/敏感，精准剔除后保留其余图片重试: {e_first}")
+                        messages_to_send[-1] = {"role": "user", "content": trimmed}
+                        valid_images = [
+                            p["image_url"]["url"]
+                            for p in trimmed
+                            if isinstance(p, dict) and p.get("type") == "image_url"
+                        ]
+                        continue
+                    print(f"[-] 检测到失效或敏感图片，自动降级为纯文本重试: {e_first}")
+                    messages_to_send[-1] = {"role": "user", "content": prompt_text}
+                    valid_images = []
+                    continue
                 raise e_first
         current_msg = response.choices[0].message
 
@@ -233,9 +237,13 @@ async def ask_llm(
                     })
                 elif fn_name == "analyze_bilibili_video":
                     v_url = args.get("url", "") if isinstance(args, dict) else str(args)
+                    v_title = args.get("title", "") if isinstance(args, dict) else ""
+                    v_uploader = args.get("uploader", "") if isinstance(args, dict) else ""
                     v_focus = args.get("focus_prompt", "") if isinstance(args, dict) else None
-                    print(f"[*] 执行 B站 视频多模态逐秒视觉深度解析 (轮次 {step+1}): {v_url}")
-                    v_res = await analyze_bilibili_video(v_url, focus_prompt=v_focus)
+                    print(f"[*] 执行 B站 视频多模态逐秒视觉深度解析 (轮次 {step+1}): url={v_url!r}, title={v_title[:25]!r}, up={v_uploader!r}")
+                    v_res = await analyze_bilibili_video(
+                        v_url, focus_prompt=v_focus, title=v_title, uploader=v_uploader
+                    )
                     messages_to_send.append({
                         "role": "tool",
                         "tool_call_id": tc.id,

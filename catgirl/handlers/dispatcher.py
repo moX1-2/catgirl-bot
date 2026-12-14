@@ -10,7 +10,8 @@ import os
 import re
 import html
 import random
-from typing import Dict, Any
+import time
+from typing import Dict, Any, List, Tuple
 
 from ..config import (
     BOT_QQ,
@@ -19,7 +20,9 @@ from ..config import (
     FISH_TRIGGER_PROBABILITY,
     FORWARD_FOLD_ENABLED,
     FORWARD_FOLD_THRESHOLD,
-    FORWARD_FOLD_LINES
+    FORWARD_FOLD_LINES,
+    ACK_EMOJI_ENABLED,
+    ACK_EMOJI_ID,
 )
 from ..limiter import dm_limiter, blacklist_manager
 from ..onebot.client import (
@@ -33,6 +36,9 @@ from ..onebot.parser import (
     clean_markdown_for_qq,
     get_msg_content,
     get_forward_content,
+    parse_forward_nodes,
+    parse_json_card,
+    parse_xml_card,
     resolve_and_transcribe_record,
 )
 from ..onebot.context import (
@@ -100,6 +106,66 @@ async def _collect_images(ws, file_values, image_urls):
         if isinstance(url, str) and url and url not in image_urls:
             image_urls.append(url)
 
+_CONTEXT_IMAGE_REF_RE = re.compile(
+    r"(这图|上图|上面|刚才|刚刚|前面|这张|这几张|那张|那几张|看看|看下|看一下|帮我看|"
+    r"图里|图中|图片|截图|表情包|画的啥|画的是|什么游戏|啥游戏|什么角色|啥角色|什么番|啥番|"
+    r"谁画的|出处|原图|转发|聊天记录|评一下|评价一下|锐评|怎么看|啥意思|什么意思|讲的啥|说了啥)"
+)
+
+
+def _select_context_images(
+    typed_text: str,
+    user_id: Any,
+    img_metas: List[Dict[str, Any]],
+    now_ts: float = 0.0,
+) -> Tuple[List[str], str]:
+    """
+    群聊无图且未引用时的上下文图片条件回溯 (A/B/C 分流):
+    - 情况 B: 文本包含明确指代前面/看图词，或几乎未输入文字（仅 @ 机器人） -> 带上最近上下文图
+    - 情况 A: 同一发送者在最近 90 秒内发过图/合并转发 -> 仅带上该发送者刚发的图
+    - 情况 C: 独立提问（如“你知道氖基米吗”） -> 不带无关历史图，避免干扰回答与触发审核
+    """
+    if not img_metas:
+        return [], ""
+
+    clean = (typed_text or "").strip()
+    # 剥离仅剩唤醒词的纯呼唤（如 "@喵喵" / "小橘"）
+    stripped_wake = re.sub(r"^(?:@?\s*(?:小橘|阿橘|橘宝|猫猫|喵喵)[,，。!！?？\s]*)+$", "", clean).strip()
+
+    if not stripped_wake or _CONTEXT_IMAGE_REF_RE.search(clean):
+        return [m["url"] for m in img_metas if m.get("url")], "explicit_ref"
+
+    uid_str = str(user_id) if user_id is not None else ""
+    now = now_ts if now_ts > 0 else time.time()
+    same_user_recent = [
+        m["url"]
+        for m in img_metas
+        if m.get("url")
+        and m.get("user_id") == uid_str
+        and m.get("time", 0.0) > 0
+        and (now - float(m["time"])) <= 90.0
+    ]
+    if same_user_recent:
+        return same_user_recent, "same_sender_recent"
+
+    return [], "independent_query"
+
+
+async def _send_ack_emoji(ws, message_id) -> None:
+    """群聊触发后异步给原消息贴上已收到表情回应 (如 👌 128076)，不阻塞主回复流程"""
+    try:
+        resp = await call_api(
+            ws,
+            "set_msg_emoji_like",
+            {"message_id": message_id, "emoji_id": str(ACK_EMOJI_ID), "set": True},
+            timeout=3.0,
+        )
+        if resp and resp.get("status") != "ok":
+            print(f"[-] 贴表情回应未成功: {resp.get('wording') or resp.get('message')}")
+    except Exception as e:
+        print(f"[-] 贴表情回应异常: {e}")
+
+
 async def process_message_event(ws, event: Dict[str, Any]):
     """处理 OneBot message 消息事件"""
     user_id = event.get("user_id")
@@ -133,6 +199,7 @@ async def process_message_event(ws, event: Dict[str, Any]):
     context_text_parts = []   # 包含表情包摘要与面部表情的语义上下文 (供模型理解)
     image_urls = []
     forward_ids = []
+    inline_forwards = []
     reply_ids = []
     pending_image_files = []   # 需要经 get_image 换成直链的 file 字段
     pending_records = []       # 当前消息中的语音分段 (file, url)
@@ -173,11 +240,24 @@ async def process_message_event(ws, event: Dict[str, Any]):
                 if (rec_f or rec_u) and (rec_f, rec_u) not in pending_records:
                     pending_records.append((rec_f, rec_u))
             elif seg_type == "forward":
-                fid = seg_data.get("id")
-                if fid: forward_ids.append(fid)
+                fid = str(seg_data.get("id") or "").strip()
+                sub_content = seg_data.get("content")
+                if isinstance(sub_content, list) and sub_content:
+                    inline_forwards.append((fid, sub_content))
+                elif fid and fid not in forward_ids:
+                    forward_ids.append(fid)
             elif seg_type == "reply":
-                rid = seg_data.get("id")
-                if rid: reply_ids.append(rid)
+                rid = str(seg_data.get("id") or "").strip()
+                if rid and rid not in reply_ids:
+                    reply_ids.append(rid)
+            elif seg_type == "json":
+                card_txt = parse_json_card(seg_data.get("data"))
+                if card_txt:
+                    context_text_parts.append(card_txt)
+            elif seg_type == "xml":
+                card_txt = parse_xml_card(seg_data.get("data"))
+                if card_txt:
+                    context_text_parts.append(card_txt)
 
     # 提取 CQ 码兜底
     if raw_text:
@@ -198,10 +278,15 @@ async def process_message_event(ws, event: Dict[str, Any]):
             rec_u = html.unescape(u_m.group(1)).strip() if u_m else ""
             if (rec_f or rec_u) and (rec_f, rec_u) not in pending_records:
                 pending_records.append((rec_f, rec_u))
+        inline_fids = {fid for fid, _ in inline_forwards if fid}
         for m in re.finditer(r"\[CQ:forward,id=([^,\]]+)\]", raw_text):
-            forward_ids.append(m.group(1))
+            fid = m.group(1).strip()
+            if fid and fid not in forward_ids and fid not in inline_fids:
+                forward_ids.append(fid)
         for m in re.finditer(r"\[CQ:reply,id=([^,\]]+)\]", raw_text):
-            reply_ids.append(m.group(1))
+            rid = m.group(1).strip()
+            if rid and rid not in reply_ids:
+                reply_ids.append(rid)
 
     # typed_text: 严格仅限用户敲键盘打出来的文字，杜绝一切图片 summary 伪造唤醒！
     typed_text = "".join(typed_text_parts).strip()
@@ -261,12 +346,28 @@ async def process_message_event(ws, event: Dict[str, Any]):
     if not is_triggered:
         return
 
+    # 群聊确认唤醒后立即异步贴上 👌 表情回应（告知群友已收到正在思考，不阻塞主流程）
+    if msg_type == "group" and ACK_EMOJI_ENABLED and ACK_EMOJI_ID and event.get("message_id") is not None:
+        asyncio.create_task(_send_ack_emoji(ws, event.get("message_id")))
+
     # 仅在确认唤醒后再解析图片 file -> 直链，避免大群普通表情包刷屏触发无谓 get_image RPC
     if pending_image_files:
         await _collect_images(ws, pending_image_files, image_urls)
 
     # 展开合并转发与引用
     extra_context_lines = []
+    for fid, sub_content in inline_forwards:
+        f_lines, f_imgs = await parse_forward_nodes(ws, sub_content, depth=0, max_depth=3, root_forward_id=fid or None)
+        if f_lines:
+            extra_context_lines.append("【合并转发内容】:\n" + "\n".join(f_lines))
+        for u in f_imgs:
+            if u not in image_urls: image_urls.append(u)
+        if not f_lines and not f_imgs and fid:
+            f_txt, f_imgs = await get_forward_content(ws, fid)
+            if f_txt: extra_context_lines.append(f_txt)
+            for u in f_imgs:
+                if u not in image_urls: image_urls.append(u)
+
     for fid in forward_ids:
         f_txt, f_imgs = await get_forward_content(ws, fid)
         if f_txt: extra_context_lines.append(f_txt)
@@ -320,12 +421,17 @@ async def process_message_event(ws, event: Dict[str, Any]):
             session_key = f"group_{group_id}_user_{user_id}"
         else:
             session_key = f"group_{group_id}"
-        recent_ctx, context_images = await fetch_recent_group_context(
-            ws, group_id, event.get("message_id"), limit=GROUP_CONTEXT_LIMIT
+        recent_ctx, context_image_metas = await fetch_recent_group_context(
+            ws, group_id, event.get("message_id"), limit=GROUP_CONTEXT_LIMIT, return_image_meta=True
         )
-        if not image_urls and context_images:
-            print(f"[*] 当前消息无图，回溯补充群聊最近 {len(context_images)} 张表情包/图片供视觉分析")
-            image_urls.extend(context_images)
+        # 若用户明确引用了无图消息（例如引用纯文本或 B站/网页分享卡片），不再硬塞更早的不相关群聊表情包干扰视觉
+        if not image_urls and not reply_ids and context_image_metas:
+            selected_imgs, reason = _select_context_images(typed_text, user_id, context_image_metas)
+            if selected_imgs:
+                print(f"[*] 当前消息无图，按条件回溯 ({reason}) 补充 {len(selected_imgs)} 张群聊图片供视觉分析")
+                image_urls.extend(selected_imgs)
+            else:
+                print(f"[*] 判定为独立提问 ({reason})，跳过无关群聊历史图片 ({len(context_image_metas)} 张)")
     else:
         session_key = f"private_{user_id}"
         recent_ctx = ""

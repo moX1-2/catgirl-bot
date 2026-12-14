@@ -153,3 +153,7 @@ DM_LIMIT_PER_MINUTE = int(os.getenv("DM_LIMIT_PER_MINUTE", "5"))
 
 # 关键词唤醒概率
 FISH_TRIGGER_PROBABILITY = float(os.getenv("FISH_TRIGGER_PROBABILITY", "0.0"))  # 「鱼」关键词概率唤醒 (已停用置 0, 节约额度; 触发逻辑见 dispatcher.py)
+
+# 群聊触发回复前的表情回应 (默认贴 👌 128076，回复后保持不动)
+ACK_EMOJI_ENABLED = os.getenv("ACK_EMOJI_ENABLED", "true").lower() in ("true", "1", "yes")
+ACK_EMOJI_ID = os.getenv("ACK_EMOJI_ID", "128076").strip()

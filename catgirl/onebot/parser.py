@@ -7,6 +7,7 @@ OneBot 11 消息与富文本解析器
 import os
 import re
 import html
+import json
 import time
 from pathlib import Path
 from typing import Tuple, List, Optional
@@ -44,18 +45,196 @@ def decode_qq_face(face_id: str) -> str:
     """将 QQ 原生表情 ID 解码为直观的文本标签 (如 178 -> [滑稽])"""
     return QQ_FACE_MAP.get(str(face_id), f"[表情#{face_id}]")
 
+def _normalize_card_url(raw_url: str) -> str:
+    """规范化卡片中提取出的跳转链接，过滤无效或非网页协议"""
+    if not isinstance(raw_url, str):
+        return ""
+    u = html.unescape(raw_url).strip().replace("\\/", "/")
+    if not u:
+        return ""
+    if u.startswith(("http://", "https://")):
+        return u
+    if re.match(r"^(?:b23\.tv|bili2233\.cn|www\.|m\.q\.qq\.com)/", u, re.I):
+        return "https://" + u
+    return ""
+
+
+def parse_json_card(raw_data) -> str:
+    """
+    解析 OneBot json 消息段 (QQ 小程序、B站/知乎/小红书/公众号/网页/音乐分享卡片)
+    返回可读摘要与真实跳转链接，无法解析时返回空字符串。
+    """
+    if not raw_data:
+        return ""
+    obj = None
+    if isinstance(raw_data, dict):
+        obj = raw_data
+    elif isinstance(raw_data, str):
+        s = html.unescape(raw_data).strip()
+        if not s:
+            return ""
+        try:
+            obj = json.loads(s)
+        except Exception:
+            # 兜底用正则抽取常见字段
+            m_url = re.search(r'"(?:qqdocurl|jumpUrl|musicUrl)"\s*:\s*"([^"]+)"', s)
+            m_desc = re.search(r'"(?:desc|prompt|title)"\s*:\s*"([^"]+)"', s)
+            url_v = _normalize_card_url(m_url.group(1)) if m_url else ""
+            desc_v = m_desc.group(1).strip() if m_desc else ""
+            if desc_v and url_v:
+                return f"[分享卡片: {desc_v} | 链接: {url_v}]"
+            if url_v:
+                return f"[分享卡片: 链接: {url_v}]"
+            if desc_v:
+                return f"[分享卡片: {desc_v}]"
+            return ""
+
+    if not isinstance(obj, dict):
+        return ""
+
+    prompt = str(obj.get("prompt") or "").strip()
+    meta = obj.get("meta") if isinstance(obj.get("meta"), dict) else {}
+
+    source = ""
+    title = ""
+    desc = ""
+    url = ""
+
+    # 1. QQ 小程序卡片 (B站/小红书/知乎/抖音等常见于 meta.detail_1)
+    detail = meta.get("detail_1") if isinstance(meta.get("detail_1"), dict) else None
+    if detail:
+        source = str(detail.get("title") or "").strip()
+        desc = str(detail.get("desc") or "").strip()
+        url = _normalize_card_url(detail.get("qqdocurl") or "") or _normalize_card_url(detail.get("url") or "")
+
+    # 2. 网页 / 公众号 / 新闻分享卡片 (meta.news)
+    if not (title or desc or url):
+        news = meta.get("news") if isinstance(meta.get("news"), dict) else None
+        if news:
+            source = str(news.get("tag") or "").strip()
+            title = str(news.get("title") or "").strip()
+            desc = str(news.get("desc") or "").strip()
+            url = _normalize_card_url(news.get("jumpUrl") or "") or _normalize_card_url(news.get("url") or "")
+
+    # 3. 音乐分享卡片 (meta.music)
+    if not (title or desc or url):
+        music = meta.get("music") if isinstance(meta.get("music"), dict) else None
+        if music:
+            source = str(music.get("tag") or "音乐").strip()
+            title = str(music.get("title") or "").strip()
+            desc = str(music.get("desc") or "").strip()
+            url = _normalize_card_url(music.get("jumpUrl") or "") or _normalize_card_url(music.get("musicUrl") or "")
+
+    # 4. 通用 meta 遍历兜底
+    if not (title or desc or url):
+        for v in meta.values():
+            if not isinstance(v, dict):
+                continue
+            if not source:
+                source = str(v.get("tag") or v.get("source") or "").strip()
+            if not title:
+                title = str(v.get("title") or "").strip()
+            if not desc:
+                desc = str(v.get("desc") or v.get("summary") or "").strip()
+            if not url:
+                for uk in ("qqdocurl", "jumpUrl", "url", "musicUrl", "preview"):
+                    cand = _normalize_card_url(v.get(uk) or "")
+                    if cand:
+                        url = cand
+                        break
+
+    parts: List[str] = []
+    if source:
+        parts.append(source)
+    if title and title != source:
+        parts.append(title)
+    if desc and desc not in (title, source):
+        parts.append(desc)
+    if not parts and prompt:
+        parts.append(prompt)
+    if url:
+        parts.append(f"链接: {url}")
+
+    if not parts:
+        return ""
+    return f"[分享卡片: {' | '.join(parts)}]"
+
+
+def parse_xml_card(raw_data) -> str:
+    """解析 OneBot xml 分享卡片，提取标题、摘要与链接"""
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        return ""
+    s = html.unescape(raw_data).strip()
+    m_url = re.search(r'\burl="([^"]+)"', s)
+    m_brief = re.search(r'\bbrief="([^"]+)"', s)
+    m_title = re.search(r"<title>([^<]+)</title>", s)
+    m_summary = re.search(r"<summary>([^<]+)</summary>", s)
+
+    url = _normalize_card_url(m_url.group(1)) if m_url else ""
+    title = m_title.group(1).strip() if m_title else ""
+    summary = m_summary.group(1).strip() if m_summary else ""
+    brief = m_brief.group(1).strip() if m_brief else ""
+
+    parts: List[str] = []
+    if title:
+        parts.append(title)
+    if summary and summary != title:
+        parts.append(summary)
+    if not parts and brief:
+        parts.append(brief)
+    if url:
+        parts.append(f"链接: {url}")
+    if not parts:
+        return ""
+    return f"[分享卡片: {' | '.join(parts)}]"
+
+
+def _extract_cards_from_cq(raw_str: str) -> List[str]:
+    """从 CQ 码兜底提取 json/xml 卡片摘要"""
+    if not raw_str:
+        return []
+    cards: List[str] = []
+    for m in re.finditer(r"\[CQ:json,data=([^\]]+)\]", raw_str):
+        c = parse_json_card(m.group(1))
+        if c and c not in cards:
+            cards.append(c)
+    for m in re.finditer(r"\[CQ:xml,data=([^\]]+)\]", raw_str):
+        c = parse_xml_card(m.group(1))
+        if c and c not in cards:
+            cards.append(c)
+    return cards
+
+
 def extract_clean_text(raw_msg, raw_str=""):
     text = ""
     if isinstance(raw_msg, list):
         parts = []
         for seg in raw_msg:
-            if isinstance(seg, dict) and seg.get("type") == "text":
-                parts.append(seg.get("data", {}).get("text", ""))
-        text = "".join(parts).strip()
+            if not isinstance(seg, dict):
+                continue
+            st = seg.get("type")
+            sd = seg.get("data", {}) or {}
+            if st == "text":
+                t = sd.get("text", "")
+                if t:
+                    parts.append(t)
+            elif st == "json":
+                c = parse_json_card(sd.get("data"))
+                if c:
+                    parts.append(c)
+            elif st == "xml":
+                c = parse_xml_card(sd.get("data"))
+                if c:
+                    parts.append(c)
+        text = " ".join(p.strip() for p in parts if p and p.strip()).strip()
     elif isinstance(raw_msg, str):
-        text = re.sub(r"\[CQ:[^]]+\]", "", raw_msg).strip()
+        cards = _extract_cards_from_cq(raw_msg)
+        plain = re.sub(r"\[CQ:[^]]+\]", "", raw_msg).strip()
+        text = " ".join([x for x in ([plain] + cards) if x]).strip()
     if not text and raw_str:
-        text = re.sub(r"\[CQ:[^]]+\]", "", raw_str).strip()
+        cards = _extract_cards_from_cq(raw_str)
+        plain = re.sub(r"\[CQ:[^]]+\]", "", raw_str).strip()
+        text = " ".join([x for x in ([plain] + cards) if x]).strip()
     return text
 
 
@@ -137,6 +316,12 @@ def extract_text_from_segments(segments):
             lines.append("[图片]")
         elif st == "record":
             lines.append("[语音消息]")
+        elif st == "json":
+            c = parse_json_card(sd.get("data"))
+            if c: lines.append(c)
+        elif st == "xml":
+            c = parse_xml_card(sd.get("data"))
+            if c: lines.append(c)
     return " ".join(lines).strip()
 
 
@@ -239,39 +424,60 @@ async def resolve_and_transcribe_record(
                 pass
 
 
-async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
+async def parse_forward_nodes(
+    ws,
+    nodes,
+    depth: int = 0,
+    max_depth: int = 3,
+    root_forward_id=None,
+    max_nodes: int = 25,
+    voice_quota_limit: int = 3,
+) -> Tuple[List[str], List[str]]:
     """
-    递归解构合并转发消息 (全面支持嵌套合并转发、嵌套图包、多层嵌套)
+    递归解析合并转发节点列表 (全面支持嵌套合并转发、嵌套图包、多层嵌套与语音转写)
+    返回: (文本摘要行列表, 图片直链列表)
     """
-    if depth > max_depth:
-        return "", []
+    if depth > max_depth or not isinstance(nodes, list) or not nodes:
+        return [], []
 
-    resp = await call_api(ws, "get_forward_msg", {"id": str(forward_id)})
-    if not resp or resp.get("status") != "ok":
-        return "", []
+    lines: List[str] = []
+    forward_images: List[str] = []
+    voice_quota = [max(0, int(voice_quota_limit))]
 
-    messages = resp.get("data", {}).get("messages", [])
-    lines = []
-    forward_images = []
-    voice_quota = [3]
-
-    async def parse_node_list(nodes, sub_depth):
-        if sub_depth > max_depth:
+    async def _walk(node_list, sub_depth):
+        if sub_depth > max_depth or not isinstance(node_list, list):
             return
 
-        for m in nodes[:25]:
-            s_name = (m.get("sender") or {}).get("card") or (m.get("sender") or {}).get("nickname") or "某人"
-            msg_body = m.get("message") or m.get("content")
-            m_raw = m.get("raw_message", "")
+        for m in node_list[:max_nodes]:
+            if not isinstance(m, dict):
+                continue
+            # 兼容 {"type": "node", "data": {...}} 与已解包的 node dict
+            if m.get("type") == "node" and isinstance(m.get("data"), dict):
+                m = m["data"]
+
+            sender_obj = m.get("sender") if isinstance(m.get("sender"), dict) else {}
+            s_name = (
+                sender_obj.get("card")
+                or sender_obj.get("nickname")
+                or m.get("nickname")
+                or m.get("name")
+                or "某人"
+            )
+            msg_body = m.get("message") if m.get("message") is not None else m.get("content")
+            m_raw = m.get("raw_message", "") or ""
+            if isinstance(msg_body, str) and not m_raw:
+                m_raw = msg_body
 
             node_imgs = []
             node_texts = []
             node_records = []
+            seen_nested_fids = set()
 
             # 1. 结构化 message / content 数组解析
             if isinstance(msg_body, list):
                 for s in msg_body:
-                    if not isinstance(s, dict): continue
+                    if not isinstance(s, dict):
+                        continue
                     st = s.get("type")
                     sd = s.get("data", {}) or {}
 
@@ -279,16 +485,20 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
                         u = sd.get("url") or ""
                         f = sd.get("file") or ""
                         if u and isinstance(u, str) and u.startswith("http"):
-                            node_imgs.append(html.unescape(u).strip())
+                            clean_u = html.unescape(u).strip()
+                            if clean_u not in node_imgs:
+                                node_imgs.append(clean_u)
                         elif f and isinstance(f, str):
                             if f.startswith("http"):
-                                node_imgs.append(html.unescape(f).strip())
+                                clean_u = html.unescape(f).strip()
+                                if clean_u not in node_imgs:
+                                    node_imgs.append(clean_u)
                             else:
                                 try:
                                     img_r = await call_api(ws, "get_image", {"file": f}, timeout=2.5)
                                     if img_r and isinstance(img_r.get("data"), dict) and img_r["data"].get("url"):
                                         direct_url = html.unescape(img_r["data"]["url"]).strip()
-                                        if direct_url.startswith("http"):
+                                        if direct_url.startswith("http") and direct_url not in node_imgs:
                                             node_imgs.append(direct_url)
                                 except Exception:
                                     pass
@@ -302,22 +512,45 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
                     elif st == "forward":
                         # 核心突破：递归解构嵌套合并转发/嵌套图包
                         sub_content = sd.get("content")
+                        sub_fid = sd.get("id")
+                        if sub_fid:
+                            seen_nested_fids.add(str(sub_fid).strip())
                         if isinstance(sub_content, list) and sub_content:
-                            await parse_node_list(sub_content, sub_depth + 1)
-                        elif sd.get("id"):
-                            sub_txt, sub_imgs = await get_forward_content(ws, sd["id"], sub_depth + 1, max_depth)
+                            await _walk(sub_content, sub_depth + 1)
+                        elif sub_fid and str(sub_fid).strip() != str(root_forward_id or ""):
+                            sub_txt, sub_imgs = await get_forward_content(
+                                ws,
+                                sub_fid,
+                                depth=sub_depth + 1,
+                                max_depth=max_depth,
+                                max_nodes=max_nodes,
+                                voice_quota_limit=voice_quota[0],
+                            )
                             if sub_txt:
                                 node_texts.append(sub_txt)
-                            node_imgs.extend(sub_imgs)
+                            for u in sub_imgs:
+                                if u not in node_imgs:
+                                    node_imgs.append(u)
 
                     elif st == "node":
                         sub_content = sd.get("content") or sd.get("message")
                         if isinstance(sub_content, list) and sub_content:
-                            await parse_node_list(sub_content, sub_depth + 1)
+                            await _walk(sub_content, sub_depth + 1)
 
                     elif st == "text":
                         t = sd.get("text", "").strip()
-                        if t: node_texts.append(t)
+                        if t:
+                            node_texts.append(t)
+
+                    elif st == "json":
+                        c = parse_json_card(sd.get("data"))
+                        if c:
+                            node_texts.append(c)
+
+                    elif st == "xml":
+                        c = parse_xml_card(sd.get("data"))
+                        if c:
+                            node_texts.append(c)
 
             # 2. CQ 码兜底与纯文本兜底
             if not node_texts and m_raw:
@@ -328,7 +561,8 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
             if m_raw:
                 for match in re.finditer(r"\[CQ:(?:image|mface|marketface)[^]]*url=([^,\]]+)", m_raw):
                     clean_u = html.unescape(match.group(1)).strip()
-                    if clean_u not in node_imgs: node_imgs.append(clean_u)
+                    if clean_u not in node_imgs:
+                        node_imgs.append(clean_u)
 
                 for match in re.finditer(r"\[CQ:record,[^\]]+\]", m_raw):
                     cq_seg = match.group(0)
@@ -341,12 +575,21 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
 
                 for match in re.finditer(r"\[CQ:forward,id=([^,\]]+)\]", m_raw):
                     nested_fid = match.group(1).strip()
-                    if nested_fid != str(forward_id):
-                        sub_txt, sub_imgs = await get_forward_content(ws, nested_fid, sub_depth + 1, max_depth)
+                    if nested_fid and nested_fid != str(root_forward_id or "") and nested_fid not in seen_nested_fids:
+                        seen_nested_fids.add(nested_fid)
+                        sub_txt, sub_imgs = await get_forward_content(
+                            ws,
+                            nested_fid,
+                            depth=sub_depth + 1,
+                            max_depth=max_depth,
+                            max_nodes=max_nodes,
+                            voice_quota_limit=voice_quota[0],
+                        )
                         if sub_txt:
                             node_texts.append(sub_txt)
                         for u in sub_imgs:
-                            if u not in node_imgs: node_imgs.append(u)
+                            if u not in node_imgs:
+                                node_imgs.append(u)
 
             for rec_f, rec_u, rec_mid in node_records:
                 if voice_quota[0] > 0:
@@ -372,9 +615,43 @@ async def get_forward_content(ws, forward_id, depth=0, max_depth=3):
             if txt:
                 lines.append(f"{s_name}: {txt}")
 
-    await parse_node_list(messages, depth)
+    await _walk(nodes, depth)
+    return lines[:max_nodes], forward_images
+
+
+async def get_forward_content(
+    ws,
+    forward_id,
+    depth: int = 0,
+    max_depth: int = 3,
+    max_nodes: int = 25,
+    voice_quota_limit: int = 3,
+):
+    """
+    递归解构合并转发消息 (全面支持嵌套合并转发、嵌套图包、多层嵌套)
+    """
+    if depth > max_depth or not forward_id:
+        return "", []
+
+    resp = await call_api(ws, "get_forward_msg", {"id": str(forward_id)}, timeout=5.0)
+    if not resp or resp.get("status") != "ok":
+        return "", []
+
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+    messages = data.get("messages") or data.get("message") or data.get("nodes") or []
+    lines, forward_images = await parse_forward_nodes(
+        ws,
+        messages,
+        depth=depth,
+        max_depth=max_depth,
+        root_forward_id=str(forward_id),
+        max_nodes=max_nodes,
+        voice_quota_limit=voice_quota_limit,
+    )
+    if not lines and not forward_images:
+        return "", []
     summary_header = "【嵌套合并转发内容】:" if depth > 0 else "【合并转发内容】:"
-    return summary_header + "\n" + "\n".join(lines[:25]), forward_images
+    return summary_header + "\n" + "\n".join(lines[:max_nodes]), forward_images
 
 async def get_msg_content(ws, msg_id):
     """
@@ -388,6 +665,7 @@ async def get_msg_content(ws, msg_id):
     sub_imgs = []
     forward_texts = []
     record_items = []
+    seen_fids = set()
 
     sender_info = data.get("sender", {}) or {}
     orig_sender = sender_info.get("card") or sender_info.get("nickname") or ""
@@ -416,23 +694,21 @@ async def get_msg_content(ws, msg_id):
                 if (rec_f or rec_u) and (rec_f, rec_u) not in record_items:
                     record_items.append((rec_f, rec_u))
             elif st == "forward":
-                fid = sd.get("id")
+                fid = str(sd.get("id") or "").strip()
+                if fid:
+                    seen_fids.add(fid)
                 sub_content = sd.get("content")
+                parsed_inline = False
                 if isinstance(sub_content, list) and sub_content:
-                    f_lines = []
-                    for m in sub_content[:25]:
-                        s_name = (m.get("sender") or {}).get("card") or (m.get("sender") or {}).get("nickname") or "某人"
-                        m_msg = m.get("message") or m.get("content")
-                        m_txt = ""
-                        if isinstance(m_msg, list):
-                            m_txt = extract_text_from_segments(m_msg)
-                        if not m_txt and m.get("raw_message"):
-                            m_txt = re.sub(r"\[CQ:[^]]+\]", "", m["raw_message"]).strip()
-                        if m_txt:
-                            f_lines.append(f"{s_name}: {m_txt}")
+                    f_lines, f_imgs = await parse_forward_nodes(
+                        ws, sub_content, depth=0, max_depth=3, root_forward_id=fid or None
+                    )
                     if f_lines:
                         forward_texts.append("【合并转发聊天记录】:\n" + "\n".join(f_lines[:25]))
-                elif fid:
+                    if f_imgs:
+                        sub_imgs.extend(f_imgs)
+                    parsed_inline = bool(f_lines or f_imgs)
+                if not parsed_inline and fid:
                     f_txt, f_imgs = await get_forward_content(ws, fid)
                     if f_txt:
                         forward_texts.append(f_txt)
@@ -451,6 +727,9 @@ async def get_msg_content(ws, msg_id):
                 record_items.append((rec_f, rec_u))
         for m in re.finditer(r"\[CQ:forward,id=([^,\]]+)\]", raw_str):
             fid = m.group(1).strip()
+            if not fid or fid in seen_fids:
+                continue
+            seen_fids.add(fid)
             f_txt, f_imgs = await get_forward_content(ws, fid)
             if f_txt and f_txt not in forward_texts:
                 forward_texts.append(f_txt)
@@ -467,7 +746,9 @@ async def get_msg_content(ws, msg_id):
     if isinstance(message_content, list):
         text = extract_text_from_segments(message_content)
     if not text and raw_str:
-        text = re.sub(r"\[CQ:[^]]+\]", "", raw_str).strip()
+        cards = _extract_cards_from_cq(raw_str)
+        plain = re.sub(r"\[CQ:[^]]+\]", "", raw_str).strip()
+        text = " ".join([x for x in ([plain] + cards) if x]).strip()
 
     if voice_transcripts:
         v_note = "；".join(voice_transcripts)

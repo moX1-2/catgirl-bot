@@ -7,6 +7,7 @@
 
 import os
 import io
+import re
 import ssl
 import html
 import base64
@@ -164,3 +165,73 @@ async def fetch_image_as_base64(url: str, timeout: float = 20.0):
     opt_bytes, mime = await asyncio.to_thread(optimize_image_for_llm, raw_bytes)
     b64_data = base64.b64encode(opt_bytes).decode("utf-8")
     return f"data:{mime};base64,{b64_data}"
+
+
+def is_image_rejection_error(err: Exception) -> bool:
+    """
+    判断上游异常是否属于多模态图片相关的可自愈拒绝（跨厂商泛化）：
+    - 图链失效/无法拉取 (404, Cannot fetch content, NotFoundError)
+    - 各厂商内容安全/敏感审核拦截 (sensitive, 1026, data_inspection_failed, content_filter, safety, moderation, nsfw, inappropriate, prohibited)
+    - 图片格式/尺寸/解码异常 (invalid_image, unsupported image, could not process image, image exceeds)
+    - 兜底：携带图片时上游直接返回 HTTP 400 / BadRequestError / 422（排除上下文超长/额度不足）
+    """
+    err_str = str(err).lower()
+    err_name = type(err).__name__
+
+    # 排除明显的非图片类错误（如余额/限流/上下文超长）
+    if any(k in err_str for k in ("context_length", "maximum context", "too many tokens", "rate limit", "quota", "insufficient")):
+        return False
+
+    explicit_markers = (
+        "404",
+        "cannot fetch content",
+        "new_sensitive",
+        "sensitive",
+        "data_inspection_failed",
+        "content_filter",
+        "content management policy",
+        "safety",
+        "moderation",
+        "nsfw",
+        "inappropriate",
+        "prohibited",
+        "invalid_image",
+        "invalid image",
+        "unsupported image",
+        "could not process image",
+        "image_parse_error",
+        "image exceeds",
+        "(1026)",
+    )
+    if err_name in ("NotFoundError", "BadRequestError", "UnprocessableEntityError"):
+        return True
+    if any(m in err_str for m in explicit_markers):
+        return True
+    if "error code: 400" in err_str or "http 400" in err_str or "error code: 422" in err_str:
+        return True
+    return False
+
+
+def strip_rejected_image_part(content_parts, err: Exception):
+    """
+    若上游报错指明了具体被拒图片的 content[N] / content.N 索引，精准剔除该图片及其前置标签并返回新的 content_parts；
+    若无明确索引或剔除后无剩余图片，返回 None 表示应降级为纯文本重试。
+    """
+    if not isinstance(content_parts, list):
+        return None
+    m = re.search(r"content(?:\[(\d+)\]|\.(\d+))", str(err))
+    if not m:
+        return None
+    idx = int(m.group(1) or m.group(2))
+    if idx <= 0 or idx >= len(content_parts):
+        return None
+    if not isinstance(content_parts[idx], dict) or content_parts[idx].get("type") != "image_url":
+        return None
+
+    drop_indices = {idx}
+    if idx - 1 > 0 and isinstance(content_parts[idx - 1], dict) and content_parts[idx - 1].get("type") == "text":
+        drop_indices.add(idx - 1)
+
+    new_parts = [p for i, p in enumerate(content_parts) if i not in drop_indices]
+    has_remaining_img = any(isinstance(p, dict) and p.get("type") == "image_url" for p in new_parts)
+    return new_parts if has_remaining_img else None

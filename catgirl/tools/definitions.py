@@ -238,20 +238,27 @@ ANALYZE_BILIBILI_VIDEO_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": "analyze_bilibili_video",
-        "description": "解析 B站视频（BV号、av号、bilibili.com/video/ 或 b23.tv 短链），抓取元信息、关键帧画面与弹幕并生成带时间轴、分镜细节和观后感的深度总结。",
+        "description": "解析 B站视频，抓取字幕/口播台词、关键帧画面与弹幕并生成带时间轴和观后感的深度总结。既支持直接传视频链接/BV号/b23.tv/bili2233.cn 短链，也支持从 B站截图里提取视频标题(title)与 UP主昵称(uploader)自动检索锁定后解析。",
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {
                     "type": "string",
-                    "description": "B站视频链接或BV号，如 'BV1QF4m1M7Vd' 或 'https://www.bilibili.com/video/...'"
+                    "description": "B站视频链接、短链或 BV号（有链接或截图里印了 BV号时优先填此项），如 'BV1QF4m1M7Vd' 或 'https://www.bilibili.com/video/...'"
+                },
+                "title": {
+                    "type": "string",
+                    "description": "当仅有 B站截图/文字而没有链接或 BV号时，传入视频标题供自动检索定位"
+                },
+                "uploader": {
+                    "type": "string",
+                    "description": "视频 UP主昵称（可选，配合 title 使用可大幅提高精准锁定率）"
                 },
                 "focus_prompt": {
                     "type": "string",
                     "description": "用户关心的分析侧重点（可选）"
                 }
-            },
-            "required": ["url"]
+            }
         }
     }
 }
